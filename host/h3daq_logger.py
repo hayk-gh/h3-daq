@@ -11,6 +11,10 @@ Usage:
     python h3daq_logger.py --port COM5 --plot           # plus live plot
     python h3daq_logger.py --replay capture.bin         # decode a saved byte stream
     python h3daq_logger.py --port COM5 --raw-out cap.bin  # also save raw bytes
+    python h3daq_logger.py --port COM5 --cmd "rate I 2" --cmd "limit I 0 5u"
+    python h3daq_logger.py --port COM5 -i              # type commands while logging
+
+Commands: see h3daq_cmds.py or type 'help' in interactive mode.
 
 Frame format: see firmware/Core/Inc/app/proto.h and the Firmware Interface Spec.
 """
@@ -201,6 +205,10 @@ class Logger:
                   f"dropped: {st['dropped']}  fw {st['fw_version']}")
         elif fr.type == T_SAMPLE:
             self._sample(fr)
+        elif fr.type == T_RESPONSE:
+            from h3daq_cmds import describe_response
+            req_seq, text = describe_response(fr.payload)
+            print(f"[reply #{req_seq}] {text}")
 
     def _sample(self, fr: Frame) -> None:
         s = decode_sample(fr.payload)
@@ -281,6 +289,47 @@ class LivePlot:
             self.plt.pause(0.001)
 
 
+# ---------------------------------------------------------------- commands
+class CommandSender:
+    """Sends text commands as frames; optional console thread for typing them."""
+
+    def __init__(self, port, build_frame, parse_command, error_type) -> None:
+        self.port = port
+        self.build_frame = build_frame
+        self.parse_command = parse_command
+        self.error_type = error_type
+        self.seq = 0
+
+    def send(self, text: str) -> None:
+        if text.strip().lower() in ("help", "?"):
+            import h3daq_cmds
+            print(h3daq_cmds.__doc__)
+            return
+        try:
+            ftype, payload = self.parse_command(text)
+        except (self.error_type, ValueError) as e:
+            print(f"!! {e}")
+            return
+        self.port.write(self.build_frame(ftype, self.seq, payload))
+        print(f"[sent #{self.seq}] {text}")
+        self.seq = (self.seq + 1) & 0xFFFF
+
+    def start_console(self) -> None:
+        import threading
+
+        def run() -> None:
+            print("Type a command ('help' for the list).")
+            while True:
+                try:
+                    line = input()
+                except EOFError:
+                    return
+                if line.strip():
+                    self.send(line)
+
+        threading.Thread(target=run, daemon=True).start()
+
+
 # ---------------------------------------------------------------- main
 def main(argv: Optional[list] = None) -> int:
     ap = argparse.ArgumentParser(description="H3-DAQ host logger")
@@ -292,6 +341,10 @@ def main(argv: Optional[list] = None) -> int:
     ap.add_argument("--raw-out", help="also save every received byte to this file")
     ap.add_argument("--plot", action="store_true", help="live plot (needs matplotlib)")
     ap.add_argument("--quiet", action="store_true", help="don't print each sample")
+    ap.add_argument("--cmd", action="append", default=[], metavar="TEXT",
+                    help='command to send at start, e.g. "rate I 2" (repeatable)')
+    ap.add_argument("-i", "--interactive", action="store_true",
+                    help="type commands while logging ('help' lists them)")
     args = ap.parse_args(argv)
 
     csv_path = args.csv
@@ -311,8 +364,14 @@ def main(argv: Optional[list] = None) -> int:
                 log.handle(fr)
         else:
             import serial  # pyserial
+            from h3daq_cmds import CommandError, build_frame, parse_command
             with serial.Serial(args.port, args.baud, timeout=0.1) as port:
                 print(f"Listening on {args.port} @ {args.baud}. Ctrl+C to stop.")
+                sender = CommandSender(port, build_frame, parse_command, CommandError)
+                for text in args.cmd:
+                    sender.send(text)
+                if args.interactive:
+                    sender.start_console()
                 while True:
                     data = port.read(port.in_waiting or 1)
                     if not data:

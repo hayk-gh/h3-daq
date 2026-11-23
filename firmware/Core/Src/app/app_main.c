@@ -1,15 +1,13 @@
 /**
  * @file    app_main.c
- * @brief   H3-DAQ application: measure DUT voltage and leakage current and
- *          stream them to the host as binary frames (see proto.h).
+ * @brief   H3-DAQ application: measure DUT voltage and leakage current,
+ *          stream them to the host, and obey host commands (see cmd.h).
  *
- * Output goes to BOTH the ST-Link USB serial port (LPUART1) and the RS-485
- * port (USART1), 115200 8N1. Read it with host/h3daq_logger.py; a plain
- * serial terminal will show unreadable bytes.
+ * Link: USB serial (LPUART1) and RS-485 (USART1), 115200 8N1, binary frames
+ * (proto.h). Use host/h3daq_logger.py on the PC.
  *
- * Every 500 ms: one V_DUT and one I_DUT sample frame.
- * Every 1 s:    one status frame (uptime, fault flags, dropped frames).
- * Messages for humans go out as LOG frames (app_log), shown by the logger.
+ * Default after boot: running, V and I every 500 ms, auto-ranging, no limits.
+ * The host can change all of that with commands.
  *
  * At boot the front end is zero-calibrated: HV MUST BE OFF when the board
  * powers up or resets.
@@ -23,21 +21,21 @@
 #include <stdio.h>
 
 #include "main.h"
-#include "usart.h"
 #include "app/ads124s08.h"
 #include "app/ads124s08_port_stm32.h"
+#include "app/cmd.h"
 #include "app/frontend.h"
+#include "app/link_stm32.h"
 #include "app/proto.h"
 
 /* Which front end is connected: FE_BOARD_PROTO_25V (115k / 10k divider)
- * or FE_BOARD_REAL (200 Meg / 10k divider). */
-#define H3DAQ_BOARD FE_BOARD_PROTO_25V
+ * or FE_BOARD_REAL (200 Meg / 10k divider). Keep BOARD_KIND in step. */
+#define H3DAQ_BOARD       FE_BOARD_PROTO_25V
+#define H3DAQ_BOARD_KIND  0u        /* 0 = 25 V prototype, 1 = real HV board */
 
-#define FW_VERSION        0x0001u   /* major << 8 | minor -> "0.1" */
-#define SAMPLE_PERIOD_MS  500u
+#define FW_VERSION        0x0002u   /* major << 8 | minor -> "0.2" */
 #define STATUS_PERIOD_MS  1000u
 #define RETRY_PERIOD_MS   2000u
-#define UART_TIMEOUT_MS   50u
 
 /* ADC inputs from the v3 front end (single-ended against AINCOM). */
 #define AIN_VSENSE ADS_AIN(0)
@@ -45,26 +43,19 @@
 
 static ads124s08_t s_adc;
 static const ads124s08_io_t *s_adc_io;
-static fe_t     s_fe;
-static proto_t  s_proto;
+static fe_t           s_fe;
+static proto_t        s_proto;
+static acq_settings_t s_acq = ACQ_SETTINGS_DEFAULT;
+static cmd_ctx_t      s_cmd;
+static proto_parser_t s_rx[LINK_NUM_PORTS];
 static bool     s_ok;
 static uint32_t s_faults;           /* PROTO_F_* seen since the last status frame */
-static uint32_t s_last_sample_ms;
+static uint32_t s_last_ms[ACQ_NUM];
 static uint32_t s_last_status_ms;
 static uint32_t s_last_retry_ms;
 static uint32_t s_last_blink_ms;
 
-/* ------------------------------------------------------------ host link */
-
-/* Send a frame on USB (LPUART1) and RS-485 (USART1). The ISO1452 is
- * full-duplex, so its driver stays enabled (RS485_DE high). */
-static int link_write(void *ctx, const uint8_t *buf, size_t n)
-{
-    (void)ctx;
-    HAL_StatusTypeDef usb = HAL_UART_Transmit(&hlpuart1, (uint8_t *)buf, (uint16_t)n, UART_TIMEOUT_MS);
-    (void)HAL_UART_Transmit(&huart1, (uint8_t *)buf, (uint16_t)n, UART_TIMEOUT_MS);
-    return (usb == HAL_OK) ? 0 : -1;
-}
+/* ------------------------------------------------------------ logging */
 
 /* printf-style message to the host, sent as a LOG frame. */
 static void app_log(const char *fmt, ...)
@@ -77,39 +68,11 @@ static void app_log(const char *fmt, ...)
     proto_send_log(&s_proto, text);
 }
 
-/* printf() is not used any more: raw text would corrupt the binary stream.
+/* printf() is not used: raw text would corrupt the binary stream.
  * Kept so a stray printf() does nothing instead of crashing. Use app_log(). */
 int __io_putchar(int ch)
 {
     return ch;
-}
-
-static void send_sample(uint8_t channel, const fe_reading_t *r)
-{
-    proto_sample_t s = {
-        .timestamp_us = ads_port_micros(),
-        .channel      = channel,
-        .flags        = (uint8_t)((r->range << PROTO_SF_RANGE_SHIFT) & PROTO_SF_RANGE_MASK),
-        .raw          = (int32_t)(r->adc_v * 1.0e6f),   /* ADC input, microvolts */
-        .value        = r->value,
-    };
-    if (r->overrange) {
-        s.flags |= PROTO_SF_OVERRANGE;
-        s_faults |= PROTO_F_ADC_OVERRANGE;
-    }
-    proto_send_sample(&s_proto, &s);
-}
-
-static void send_status(uint32_t now)
-{
-    proto_status_t st = {
-        .uptime_s   = now / 1000u,
-        .faults     = s_faults,
-        .dropped    = s_proto.dropped,
-        .fw_version = FW_VERSION,
-    };
-    proto_send_status(&s_proto, &st);
-    s_faults = 0; /* report each fault in at least one status frame, then clear */
 }
 
 static uint32_t fault_for(int rc)
@@ -166,6 +129,100 @@ static const fe_io_t s_fe_io = {
     .ctx      = NULL,
 };
 
+/* ------------------------------------------------ command hardware glue */
+
+static int hw_adc_read_reg(void *ctx, uint8_t addr, uint8_t *val)
+{
+    (void)ctx;
+    return ads_read_reg(&s_adc, addr, val);
+}
+
+static int hw_adc_write_reg(void *ctx, uint8_t addr, uint8_t val)
+{
+    (void)ctx;
+    return ads_write_reg(&s_adc, addr, val);
+}
+
+static void hw_reboot(void *ctx)
+{
+    (void)ctx;
+    HAL_Delay(20);              /* let the response finish sending */
+    NVIC_SystemReset();
+}
+
+static const cmd_hw_t s_cmd_hw = {
+    .adc_read_reg  = hw_adc_read_reg,
+    .adc_write_reg = hw_adc_write_reg,
+    .reboot        = hw_reboot,
+    .ctx           = NULL,
+};
+
+/* Feed received bytes to the parsers and run any complete commands. */
+static void poll_commands(void)
+{
+    link_service();
+    for (uint8_t port = 0; port < LINK_NUM_PORTS; port++) {
+        uint8_t b;
+        proto_frame_t f;
+        while (link_read(port, &b)) {
+            if (proto_parser_feed(&s_rx[port], b, &f)) {
+                cmd_dispatch(&s_cmd, &f);
+            }
+        }
+    }
+}
+
+/* ------------------------------------------------------------ samples */
+
+static void send_sample(int ch, const fe_reading_t *r)
+{
+    proto_sample_t s = {
+        .timestamp_us = ads_port_micros(),
+        .channel      = (ch == ACQ_V) ? PROTO_CH_VDUT : PROTO_CH_IDUT,
+        .flags        = (uint8_t)((r->range << PROTO_SF_RANGE_SHIFT) & PROTO_SF_RANGE_MASK),
+        .raw          = (int32_t)(r->adc_v * 1.0e6f),   /* ADC input, microvolts */
+        .value        = r->value,
+    };
+    if (r->overrange) {
+        s.flags |= PROTO_SF_OVERRANGE;
+        s_faults |= PROTO_F_ADC_OVERRANGE;
+    }
+    if (acq_limit_exceeded(&s_acq, ch, r->value)) {
+        s.flags |= PROTO_SF_LIMIT;
+        s_faults |= PROTO_F_LIMIT;
+    }
+    proto_send_sample(&s_proto, &s);
+}
+
+static void send_status(uint32_t now)
+{
+    proto_status_t st = {
+        .uptime_s   = now / 1000u,
+        .faults     = s_faults,
+        .dropped    = s_proto.dropped,
+        .fw_version = FW_VERSION,
+    };
+    proto_send_status(&s_proto, &st);
+    s_faults = 0; /* report each fault in at least one status frame, then clear */
+}
+
+/* Measure one channel and send it. Returns the error code. */
+static int measure(int ch)
+{
+    fe_reading_t r;
+    int rc = (ch == ACQ_V) ? fe_read_voltage(&s_fe, s_acq.autorange[ACQ_V], &r)
+                           : fe_read_current(&s_fe, s_acq.autorange[ACQ_I], &r);
+    if (rc != FE_OK) {
+        return rc;
+    }
+    send_sample(ch, &r);
+    if (r.adc_status & ADS_STATUS_FL_POR) {
+        app_log("ADC reset itself - re-initialising");
+        return ADS_ERR_NOT_READY;
+    }
+    return FE_OK;
+}
+
 /* ------------------------------------------------------------ start-up */
 
 /* Bring up the ADC, then zero-calibrate the front end (HV must be off). */
@@ -206,11 +263,24 @@ static void try_start(void)
 void app_init(void)
 {
     proto_init(&s_proto, link_write, NULL);
-    HAL_GPIO_WritePin(RS485_DE_GPIO_Port, RS485_DE_Pin, GPIO_PIN_SET); /* full duplex: driver on */
+    for (uint8_t p = 0; p < LINK_NUM_PORTS; p++) {
+        proto_parser_init(&s_rx[p]);
+    }
+    link_init();
 
     app_log("H3-DAQ firmware %u.%u boot", FW_VERSION >> 8, FW_VERSION & 0xFFu);
     const fe_board_t board = H3DAQ_BOARD;
     fe_init(&s_fe, &s_fe_io, &board);     /* least sensitive ranges first */
+
+    s_cmd = (cmd_ctx_t){
+        .acq        = &s_acq,
+        .fe         = &s_fe,
+        .out        = &s_proto,
+        .hw         = &s_cmd_hw,
+        .fw_version = FW_VERSION,
+        .board_kind = H3DAQ_BOARD_KIND,
+    };
+
     s_adc_io = ads_port_init();
     try_start();
     s_last_retry_ms = HAL_GetTick();
@@ -218,6 +288,8 @@ void app_init(void)
 
 void app_loop(void)
 {
+    poll_commands();
+
     const uint32_t now = HAL_GetTick();
 
     /* Heartbeat LED: slow = OK, fast = problem */
@@ -227,9 +299,12 @@ void app_loop(void)
         HAL_GPIO_TogglePin(LD2_GPIO_Port, LD2_Pin);
     }
 
-    /* Status frame every second, even when the ADC is down. */
+    /* Status frame every second, even when stopped or the ADC is down. */
     if ((now - s_last_status_ms) >= STATUS_PERIOD_MS) {
         s_last_status_ms = now;
+        if (link_rx_overflows() != 0u) {
+            s_faults |= PROTO_F_TX_OVERFLOW;
+        }
         send_status(now);
     }
 
@@ -241,32 +316,24 @@ void app_loop(void)
         return;
     }
 
-    if ((now - s_last_sample_ms) < SAMPLE_PERIOD_MS) {
-        return;
-    }
-    s_last_sample_ms = now;
-
-    fe_reading_t v, i;
-    int rc = fe_read_voltage(&s_fe, true, &v);
-    if (rc == FE_OK) {
-        send_sample(PROTO_CH_VDUT, &v);
-        rc = fe_read_current(&s_fe, true, &i);
-    }
-    if (rc == FE_OK) {
-        send_sample(PROTO_CH_IDUT, &i);
-    }
-    if (rc != FE_OK) {
-        app_log("measure failed: %s (%d)", ads_strerror(rc), rc);
-        s_faults |= fault_for(rc);
-        s_ok = false;               /* re-init ADC + re-zero on next retry */
-        s_last_retry_ms = now;
+    if (!s_acq.running) {
         return;
     }
 
-    if ((v.adc_status | i.adc_status) & ADS_STATUS_FL_POR) {
-        app_log("ADC reset itself - re-initialising");
-        s_faults |= PROTO_F_ADC_CONFIG_LOST;
-        s_ok = false;
-        s_last_retry_ms = now;
+    for (int ch = 0; ch < ACQ_NUM; ch++) {
+        const uint32_t period = s_acq.period_ms[ch];
+        if (period == 0u || (now - s_last_ms[ch]) < period) {
+            continue;
+        }
+        s_last_ms[ch] = now;
+        int rc = measure(ch);
+        if (rc != FE_OK) {
+            app_log("measure failed: %s (%d)", ads_strerror(rc), rc);
+            s_faults |= fault_for(rc);
+            s_ok = false;               /* re-init ADC + re-zero on next retry */
+            s_last_retry_ms = now;
+            return;
+        }
+        poll_commands();                /* stay responsive between channels */
     }
 }
