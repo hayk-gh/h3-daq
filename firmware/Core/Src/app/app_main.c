@@ -9,6 +9,10 @@
  * Default after boot: running, V and I every 500 ms, auto-ranging, no limits.
  * The host can change all of that with commands.
  *
+ * Chamber sensors, once a second while running (temperature + humidity each):
+ *   SHT85   on I2C3, 0x44      SHT41 on I2C1, 0x44 (own bus: same fixed address)
+ *   HDC3022 on I2C3, 0x46      A missing sensor is retried every 10 s.
+ *
  * At boot the front end is zero-calibrated: HV MUST BE OFF when the board
  * powers up or resets.
  *
@@ -21,21 +25,26 @@
 #include <stdio.h>
 
 #include "main.h"
+#include "i2c.h"
 #include "app/ads124s08.h"
 #include "app/ads124s08_port_stm32.h"
 #include "app/cmd.h"
 #include "app/frontend.h"
 #include "app/link_stm32.h"
 #include "app/proto.h"
+#include "app/rh_sensor.h"
 
 /* Which front end is connected: FE_BOARD_PROTO_25V (115k / 10k divider)
  * or FE_BOARD_REAL (200 Meg / 10k divider). Keep BOARD_KIND in step. */
 #define H3DAQ_BOARD       FE_BOARD_PROTO_25V
 #define H3DAQ_BOARD_KIND  0u        /* 0 = 25 V prototype, 1 = real HV board */
 
-#define FW_VERSION        0x0002u   /* major << 8 | minor -> "0.2" */
+#define FW_VERSION        0x0003u   /* major << 8 | minor -> "0.3" */
 #define STATUS_PERIOD_MS  1000u
 #define RETRY_PERIOD_MS   2000u
+#define RH_PERIOD_MS      1000u     /* HDC302x: no faster than 1/s (self-heating) */
+#define RH_RETRY_MS       10000u
+#define I2C_TIMEOUT_MS    10u
 
 /* ADC inputs from the v3 front end (single-ended against AINCOM). */
 #define AIN_VSENSE ADS_AIN(0)
@@ -54,6 +63,8 @@ static uint32_t s_last_ms[ACQ_NUM];
 static uint32_t s_last_status_ms;
 static uint32_t s_last_retry_ms;
 static uint32_t s_last_blink_ms;
+static uint32_t s_last_rh_ms;
+static uint32_t s_last_rh_retry_ms;
 
 /* ------------------------------------------------------------ logging */
 
@@ -171,7 +182,123 @@ static void poll_commands(void)
         }
     }
 }
+/* ------------------------------------------------ chamber RH / T sensors */
 
+static int i2c_hw_write(void *ctx, uint8_t addr, const uint8_t *buf, size_t n)
+{
+    I2C_HandleTypeDef *h = (I2C_HandleTypeDef *)ctx;
+    return (HAL_I2C_Master_Transmit(h, (uint16_t)(addr << 1), (uint8_t *)buf, (uint16_t)n,
+                                    I2C_TIMEOUT_MS) == HAL_OK) ? 0 : -1;
+}
+
+static int i2c_hw_read(void *ctx, uint8_t addr, uint8_t *buf, size_t n)
+{
+    I2C_HandleTypeDef *h = (I2C_HandleTypeDef *)ctx;
+    return (HAL_I2C_Master_Receive(h, (uint16_t)(addr << 1), buf, (uint16_t)n,
+                                   I2C_TIMEOUT_MS) == HAL_OK) ? 0 : -1;
+}
+
+static void i2c_hw_delay(void *ctx, uint32_t ms)
+{
+    (void)ctx;
+    HAL_Delay(ms);
+}
+
+static const rh_i2c_t s_i2c3 = { i2c_hw_write, i2c_hw_read, i2c_hw_delay, &hi2c3 };
+static const rh_i2c_t s_i2c1 = { i2c_hw_write, i2c_hw_read, i2c_hw_delay, &hi2c1 };
+
+typedef struct {
+    const char     *name;
+    uint8_t         channel;   /* PROTO_CH_* */
+    rh_kind_t       kind;
+    uint8_t         addr;
+    const rh_i2c_t *bus;
+    rh_sensor_t     dev;
+    bool            warned;    /* "not found" already logged */
+} rh_slot_t;
+
+static rh_slot_t s_rh[] = {
+    { "SHT85",   PROTO_CH_SHT85,   RH_SHT3X, RH_ADDR_SHT85,   &s_i2c3, {0}, false },
+    { "SHT41",   PROTO_CH_SHT41,   RH_SHT4X, RH_ADDR_SHT41,   &s_i2c1, {0}, false },
+    { "HDC3022", PROTO_CH_HDC3022, RH_SHT3X, RH_ADDR_HDC3022, &s_i2c3, {0}, false },
+};
+#define RH_COUNT (sizeof s_rh / sizeof s_rh[0])
+
+static uint32_t rh_fault(int rc)
+{
+    return (rc == RH_ERR_CRC) ? PROTO_F_SENSOR_CRC : PROTO_F_I2C_NAK;
+}
+
+/* (Re)try any sensor that has not answered yet. */
+static void rh_init_missing(void)
+{
+    for (size_t k = 0; k < RH_COUNT; k++) {
+        rh_slot_t *r = &s_rh[k];
+        if (r->dev.present) {
+            continue;
+        }
+        int rc = rh_init(&r->dev, r->bus, r->kind, r->addr);
+        if (rc == RH_OK) {
+            app_log("%s found at 0x%02X", r->name, r->addr);
+            r->warned = false;
+        } else {
+            if (!r->warned) {             /* say it once, not every retry */
+                app_log("%s not found at 0x%02X (%s)", r->name, r->addr,
+                        rc == RH_ERR_CRC ? "CRC error" : "no answer");
+                r->warned = true;
+            }
+            s_faults |= rh_fault(rc);
+        }
+    }
+}
+
+static void send_rh_sample(const rh_slot_t *r, const rh_reading_t *m, uint32_t ts)
+{
+    proto_sample_t t = { .timestamp_us = ts, .channel = r->channel, .flags = 0,
+                         .raw = m->raw_t, .value = m->temp_c };
+    proto_sample_t h = { .timestamp_us = ts, .channel = r->channel, .flags = PROTO_SF_RH,
+                         .raw = m->raw_rh, .value = m->rh_pct };
+    proto_send_sample(&s_proto, &t);
+    proto_send_sample(&s_proto, &h);
+}
+
+/* Start every present sensor, wait once, then read them all. */
+static void rh_cycle(void)
+{
+    bool started[RH_COUNT] = { false };
+    bool any = false;
+    for (size_t k = 0; k < RH_COUNT; k++) {
+        if (s_rh[k].dev.present) {
+            int rc = rh_start(&s_rh[k].dev);
+            started[k] = (rc == RH_OK);
+            any |= started[k];
+            if (rc != RH_OK) {
+                s_faults |= rh_fault(rc);
+            }
+        }
+    }
+    if (!any) {
+        return;
+    }
+    HAL_Delay(RH_MEAS_WAIT_MS);
+    const uint32_t ts = ads_port_micros();
+    for (size_t k = 0; k < RH_COUNT; k++) {
+        if (!started[k]) {
+            continue;
+        }
+        rh_reading_t m;
+        int rc = rh_read(&s_rh[k].dev, &m);
+        if (rc == RH_OK) {
+            send_rh_sample(&s_rh[k], &m, ts);
+        } else {
+            s_faults |= rh_fault(rc);
+            if (rc == RH_ERR_NAK) {
+                s_rh[k].dev.present = false;   /* unplugged? retry later */
+                app_log("%s stopped answering", s_rh[k].name);
+            }
+        }
+    }
+}
 /* ------------------------------------------------------------ samples */
 
 static void send_sample(int ch, const fe_reading_t *r)
@@ -283,7 +410,9 @@ void app_init(void)
 
     s_adc_io = ads_port_init();
     try_start();
+    rh_init_missing();
     s_last_retry_ms = HAL_GetTick();
+    s_last_rh_retry_ms = s_last_retry_ms;
 }
 
 void app_loop(void)
@@ -306,6 +435,16 @@ void app_loop(void)
             s_faults |= PROTO_F_TX_OVERFLOW;
         }
         send_status(now);
+    }
+    /* Chamber sensors: independent of the ADC, so they keep logging even
+     * if the HV front end is down. */
+    if (s_acq.running && (now - s_last_rh_ms) >= RH_PERIOD_MS) {
+        s_last_rh_ms = now;
+        rh_cycle();
+    }
+    if ((now - s_last_rh_retry_ms) >= RH_RETRY_MS) {
+        s_last_rh_retry_ms = now;
+        rh_init_missing();
     }
 
     if (!s_ok) {
