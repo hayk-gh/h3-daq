@@ -46,6 +46,7 @@
 #define RH_RETRY_MS       10000u
 #define I2C_TIMEOUT_MS    10u
 
+#define H3DAQ_SIM_ADC     1
 /* ADC inputs from the v3 front end (single-ended against AINCOM). */
 #define AIN_VSENSE ADS_AIN(0)
 #define AIN_ISENSE ADS_AIN(1)
@@ -99,10 +100,39 @@ static uint32_t fault_for(int rc)
 }
 
 /* ------------------------------------------------ front-end hardware glue */
+#if H3DAQ_SIM_ADC
+/* Pretend test: HV off for the first 10 s (so the boot zero-cal sees 0 V),
+ * then the DUT voltage ramps 0 -> 25 V over 60 s and repeats. DUT = 2.49 Mohm,
+ * so the current ramps 0 -> 10 uA. Each amp adds a 20 uV offset that the zero
+ * calibration should remove. Uses the real gain table and range pins, so
+ * auto-ranging, limits and unit conversion all run for real. */
+static float sim_adc_volts(uint8_t channel)
+{
+    const uint32_t ms = HAL_GetTick();
+    float v_dut = 0.0f;
+    if (ms > 10000u) {
+        v_dut = 25.0f * (float)((ms - 10000u) % 60000u) / 60000.0f;
+    }
+    float out;
+    if (channel == FE_CH_VSENSE) {
+        out = v_dut * s_fe.board.k_div * s_fe.board.v_gain[s_fe.vrange];
+    } else {
+        out = (v_dut / 2.49e6f) * s_fe.board.r_shunt * s_fe.board.i_gain[s_fe.irange];
+    }
+    out += 20e-6f;
+    return (out > 2.5f) ? 2.5f : out;   /* ADC full scale */
+}
+#endif
 
 static int fe_hw_read_adc(void *ctx, uint8_t channel, float *volts, uint8_t *status)
 {
     (void)ctx;
+#if H3DAQ_SIM_ADC
+    *volts = sim_adc_volts(channel);
+    *status = 0u;
+    HAL_Delay(50);                      /* one 20 SPS conversion */
+    return ADS_OK;
+#endif
     const uint8_t ain = (channel == FE_CH_VSENSE) ? AIN_VSENSE : AIN_ISENSE;
     int rc = ads_select(&s_adc, ain, ADS_AINCOM, 1u); /* gain 1 = PGA bypassed */
     int32_t code = 0;
@@ -145,12 +175,18 @@ static const fe_io_t s_fe_io = {
 static int hw_adc_read_reg(void *ctx, uint8_t addr, uint8_t *val)
 {
     (void)ctx;
+    if (s_adc.io == NULL) {
+        return -1;                      /* ADC never started */
+    }
     return ads_read_reg(&s_adc, addr, val);
 }
 
 static int hw_adc_write_reg(void *ctx, uint8_t addr, uint8_t val)
 {
     (void)ctx;
+    if (s_adc.io == NULL) {
+        return -1;
+    }
     return ads_write_reg(&s_adc, addr, val);
 }
 
@@ -355,6 +391,10 @@ static int measure(int ch)
 /* Bring up the ADC, then zero-calibrate the front end (HV must be off). */
 static void try_start(void)
 {
+#if H3DAQ_SIM_ADC
+    app_log("SIMULATED ADC - test values only, no ADS124S08");
+    int rc;
+#else
     const ads_cfg_t cfg = ADS_CFG_DEFAULT;
     int rc = ads_init(&s_adc, s_adc_io, &cfg);
     if (rc != ADS_OK) {
@@ -364,7 +404,7 @@ static void try_start(void)
         return;
     }
     app_log("ADS124S08 ready (ID reg 0x%02X)", s_adc.dev_id);
-
+#endif
     app_log("Zero calibration - HV must be OFF");
     rc = fe_zero_voltage(&s_fe);
     if (rc == FE_OK) {

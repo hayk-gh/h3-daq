@@ -165,12 +165,18 @@ class SeqTracker:
     def __init__(self) -> None:
         self.last: Optional[int] = None
         self.lost = 0
+        self.restarts = 0
 
     def __call__(self, seq: int) -> int:
+        """Returns frames lost before seq, or -1 if the board restarted."""
         gap = 0
         if self.last is not None:
             gap = (seq - self.last - 1) & 0xFFFF
-            self.lost += gap
+            if gap >= 0x8000:          # seq went backwards: board restarted
+                self.restarts += 1
+                gap = -1
+            else:
+                self.lost += gap
         self.last = seq
         return gap
 
@@ -194,7 +200,12 @@ class Logger:
 
     def handle(self, fr: Frame) -> None:
         gap = self.seq(fr.seq)
-        if gap:
+        if gap < 0:
+            print("-- board restarted --")
+            self.unwrap = Unwrapper()
+            if self.plot:
+                self.plot.clear()
+        elif gap:
             print(f"!! {gap} frame(s) lost before seq {fr.seq}", file=sys.stderr)
         if fr.type == T_LOG:
             print(f"[board] {fr.payload.decode('utf-8', 'replace')}")
@@ -247,6 +258,8 @@ def pretty(value: float, unit: str) -> str:
     """Engineering-style formatting: 1.234 kV, 10.00 uA."""
     if unit not in ("V", "A"):
         return f"{value:.3f} {unit}"
+    if value == 0:
+        return f"0.000 {unit}"
     for scale, prefix in ((1e3, "k"), (1, ""), (1e-3, "m"), (1e-6, "u"), (1e-9, "n")):
         if abs(value) >= scale:
             return f"{value / scale:.3f} {prefix}{unit}"
@@ -269,6 +282,13 @@ class LivePlot:
         self.ax_i.set_ylabel("Leakage current (A)")
         self.ax_i.set_xlabel("Board time (s)")
         self.fig.tight_layout()
+        self.n = 0
+        
+    def clear(self) -> None:
+        """Board restarted: its clock starts again from 0, so start a fresh plot."""
+        for ts, vs in self.data.values():
+            ts.clear()
+            vs.clear()
         self.n = 0
 
     def add(self, name: str, t: float, v: float) -> None:
