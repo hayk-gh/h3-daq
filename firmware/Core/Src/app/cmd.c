@@ -39,15 +39,17 @@ static int chan_index(uint8_t ch)
 
 /* ------------------------------------------------------------ response */
 
+#define CMD_MAX_DATA 64u
+
 static void respond(cmd_ctx_t *c, const proto_frame_t *f, uint8_t result,
                     const uint8_t *data, uint8_t n)
 {
-    uint8_t pl[4 + 32];
+    uint8_t pl[4 + CMD_MAX_DATA];
     pl[0] = f->type;
     pl[1] = result;
     wr_u16(&pl[2], f->seq);
-    if (n > 32u) {
-        n = 32u;
+    if (n > CMD_MAX_DATA) {
+        n = CMD_MAX_DATA;
     }
     if (n > 0u) {
         memcpy(&pl[4], data, n);
@@ -74,7 +76,7 @@ void cmd_dispatch(cmd_ctx_t *c, const proto_frame_t *f)
     }
     const uint8_t *p = f->payload;
     const uint8_t n = f->len;
-    uint8_t out[32];
+    uint8_t out[CMD_MAX_DATA];
     uint8_t *w = out;
     uint8_t result = CMD_OK;
     int ch;
@@ -112,29 +114,62 @@ void cmd_dispatch(cmd_ctx_t *c, const proto_frame_t *f)
         if (n < 2u || (ch = chan_index(p[0])) < 0) { result = CMD_BAD_ARG; break; }
         if (p[1] == CMD_RANGE_AUTO) {
             c->acq->autorange[ch] = true;
-        } else if (ch == ACQ_V && p[1] < FE_V_NUM) {
+        } else if (fe_set_range(c->fe, (uint8_t)ch, p[1]) == FE_OK) {
             c->acq->autorange[ch] = false;
-            fe_set_vrange(c->fe, (fe_vrange_t)p[1]);
-        } else if (ch == ACQ_I && p[1] < FE_I_NUM) {
-            c->acq->autorange[ch] = false;
-            fe_set_irange(c->fe, (fe_irange_t)p[1]);
         } else {
             result = CMD_BAD_ARG;
             break;
         }
         *w++ = p[1];
+        *w++ = c->fe->ch[ch].sw;
         break;
 
-    case CMD_CAL_OFFSET:
+    case CMD_SET_SWITCHES:
+        if (n < 2u || (ch = chan_index(p[0])) < 0 ||
+            fe_set_switches(c->fe, (uint8_t)ch, p[1]) != FE_OK) {
+            result = CMD_BAD_ARG;
+            break;
+        }
+        c->acq->autorange[ch] = false;
+        *w++ = p[1];
+        w = wr_f32(w, fe_gain(c->fe, (uint8_t)ch, p[1]));
+        break;
+
+    case CMD_SET_RANGES:
+        if (n < 2u || (ch = chan_index(p[0])) < 0 || n < 2u + p[1] ||
+            fe_set_range_list(c->fe, (uint8_t)ch, &p[2], p[1]) != FE_OK) {
+            result = CMD_BAD_ARG;
+            break;
+        }
+        *w++ = c->fe->ch[ch].n;
+        memcpy(w, c->fe->ch[ch].list, c->fe->ch[ch].n);
+        w += c->fe->ch[ch].n;
+        break;
+
+    case CMD_GET_RANGES: {
         if (n < 1u || (ch = chan_index(p[0])) < 0) { result = CMD_BAD_ARG; break; }
-        rc = (ch == ACQ_V) ? fe_zero_voltage(c->fe) : fe_zero_current(c->fe);
-        if (rc != FE_OK) { result = CMD_HW_FAULT; break; }
-        if (ch == ACQ_V) {
-            for (int r = 0; r < FE_V_NUM; r++) w = wr_f32(w, c->fe->cal.v_offset[r]);
-        } else {
-            for (int r = 0; r < FE_I_NUM; r++) w = wr_f32(w, c->fe->cal.i_offset[r]);
+        const fe_chan_t *fc = &c->fe->ch[ch];
+        *w++ = c->acq->autorange[ch] ? 1u : 0u;
+        *w++ = fc->sw;
+        *w++ = (uint8_t)fc->idx;
+        *w++ = fc->n;
+        for (uint8_t k = 0; k < fc->n; k++) {
+            *w++ = fc->list[k];
+            w = wr_f32(w, fc->gain[k]);
         }
         break;
+    }
+
+    case CMD_CAL_OFFSET: {
+        if (n < 1u || (ch = chan_index(p[0])) < 0) { result = CMD_BAD_ARG; break; }
+        if (fe_zero(c->fe, (uint8_t)ch) != FE_OK) { result = CMD_HW_FAULT; break; }
+        const fe_chan_t *fc = &c->fe->ch[ch];
+        *w++ = fc->n;
+        for (uint8_t k = 0; k < fc->n; k++) {
+            w = wr_f32(w, fc->offset[fe_combo(c->fe, (uint8_t)ch, fc->list[k])]);
+        }
+        break;
+    }
 
     case CMD_CAL_GAIN: {
         /* A known voltage/current is applied; scale the current range so the
@@ -143,9 +178,9 @@ void cmd_dispatch(cmd_ctx_t *c, const proto_frame_t *f)
         const float ref = rd_f32(&p[1]);
         if (!is_finite(ref) || ref == 0.0f) { result = CMD_BAD_ARG; break; }
         fe_reading_t rd;
-        rc = (ch == ACQ_V) ? fe_read_voltage(c->fe, false, &rd) : fe_read_current(c->fe, false, &rd);
+        rc = fe_read(c->fe, (uint8_t)ch, false, &rd);
         if (rc != FE_OK) { result = CMD_HW_FAULT; break; }
-        float *corr = (ch == ACQ_V) ? &c->fe->cal.v_gain_corr[rd.range] : &c->fe->cal.i_gain_corr[rd.range];
+        float *corr = &c->fe->ch[ch].gain_corr[fe_combo(c->fe, (uint8_t)ch, rd.sw)];
         const float uncorrected = rd.value / *corr;
         /* Reject readings too small to calibrate against, or a >20 % correction. */
         const float factor = (uncorrected != 0.0f) ? ref / uncorrected : 0.0f;
@@ -154,7 +189,7 @@ void cmd_dispatch(cmd_ctx_t *c, const proto_frame_t *f)
             break;
         }
         *corr = factor;
-        *w++ = rd.range;
+        *w++ = rd.sw;
         w = wr_f32(w, factor);
         break;
     }

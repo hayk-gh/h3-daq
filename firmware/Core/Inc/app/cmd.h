@@ -11,12 +11,20 @@
  *   0x82 START_ACQ     -                          -> -
  *   0x83 STOP_ACQ      -                          -> -
  *   0x84 SET_RATE      ch u8, rate_mHz u16        -> period_ms u32   (0 = channel off, max 10 Hz)
- *   0x85 SET_RANGE     ch u8, range u8            -> range u8        (0xFF = auto-range)
+ *   0x85 SET_RANGE     ch u8, idx u8              -> idx u8, sw u8   (list entry; 0xFF = auto-range)
  *   0x86 SELF_TEST     -                          -> NOT_SUPPORTED (no self-test hardware in v3)
- *   0x87 CAL_OFFSET    ch u8                      -> offsets f32 per range   (HV OFF!)
- *   0x88 CAL_GAIN      ch u8, ref f32             -> range u8, factor f32    (known input applied)
+ *   0x87 CAL_OFFSET    ch u8                      -> n u8, offset f32 per list entry  (HV OFF!)
+ *   0x88 CAL_GAIN      ch u8, ref f32             -> sw u8, factor f32  (known input applied,
+ *                                                    corrects the switches closed now)
  *   0x89 SAVE_CAL      -                          -> NOT_SUPPORTED (flash storage comes later)
  *   0x8A SET_LIMIT     ch u8, low f32, high f32   -> -   (low == high turns the limit off)
+ *   0x8B SET_SWITCHES  ch u8, sw u8               -> sw u8, gain f32  (any combination of the
+ *                                                    channel's switches; turns auto-range off)
+ *   0x8C SET_RANGES    ch u8, n u8, sw u8 x n     -> n u8, sw u8 x n  (auto-range list, 1..8
+ *                                                    combinations; stored sorted by gain)
+ *   0x8D GET_RANGES    ch u8                      -> auto u8, sw u8, idx i8, n u8,
+ *                                                    (sw u8, gain f32) x n
+ * Switch masks: bit n-1 = SWn (V: SW1-3, I: SW4-7).
  *   0x8E ADC_READ_REG  addr u8                    -> value u8
  *   0x8F ADC_WRITE_REG addr u8, value u8          -> -
  *   0x90 REBOOT        -                          -> -   (response sent, then reset)
@@ -42,6 +50,9 @@
 #define CMD_CAL_GAIN      0x88u
 #define CMD_SAVE_CAL      0x89u
 #define CMD_SET_LIMIT     0x8Au
+#define CMD_SET_SWITCHES  0x8Bu
+#define CMD_SET_RANGES    0x8Cu
+#define CMD_GET_RANGES    0x8Du
 #define CMD_ADC_READ_REG  0x8Eu
 #define CMD_ADC_WRITE_REG 0x8Fu
 #define CMD_REBOOT        0x90u

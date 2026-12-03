@@ -4,7 +4,7 @@
  *
  * Frame (all fields little-endian):
  *   off 0  sync     u16  0x55AA  (bytes AA 55 on the wire)
- *   off 2  version  u8   0x01
+ *   off 2  version  u8   0x02  (v2: sample payload has a gain-switch byte)
  *   off 3  type     u8   PROTO_T_*
  *   off 4  seq      u16  +1 per frame sent; a gap means frames were lost
  *   off 6  len      u8   payload bytes (0..PROTO_MAX_PAYLOAD)
@@ -22,7 +22,7 @@
 
 #define PROTO_SYNC0        0xAAu
 #define PROTO_SYNC1        0x55u
-#define PROTO_VERSION      0x01u
+#define PROTO_VERSION      0x02u
 #define PROTO_HEADER_LEN   7u
 #define PROTO_CRC_LEN      2u
 #define PROTO_MAX_PAYLOAD  240u
@@ -50,8 +50,7 @@
 #define PROTO_SF_CAL_INVALID  0x08u
 #define PROTO_SF_SENSOR_CRC   0x10u
 #define PROTO_SF_RH           0x20u
-#define PROTO_SF_RANGE_SHIFT  6u      /* bits 7:6 = range index used (0 = least sensitive) */
-#define PROTO_SF_RANGE_MASK   0xC0u
+/* bits 7:6 reserved */
 
 /* Board fault flags (u32, status frame) */
 #define PROTO_F_ADC_TIMEOUT     (1u << 0)
@@ -65,14 +64,16 @@
 #define PROTO_F_WATCHDOG_RESET  (1u << 8)
 #define PROTO_F_TX_OVERFLOW     (1u << 9)
 
-/* Payload sizes */
-#define PROTO_SAMPLE_LEN   14u
+/* Payload sizes.
+ * Sample: ts_us u32 | channel u8 | flags u8 | sw u8 | raw i32 | value f32 */
+#define PROTO_SAMPLE_LEN   15u
 #define PROTO_STATUS_LEN   12u
 
 typedef struct {
     uint32_t timestamp_us; /* TIM2 microseconds (wraps ~71.6 min; host unwraps) */
     uint8_t  channel;      /* PROTO_CH_* */
-    uint8_t  flags;        /* PROTO_SF_* | range << PROTO_SF_RANGE_SHIFT */
+    uint8_t  flags;        /* PROTO_SF_* */
+    uint8_t  sw;           /* gain switches closed, bit n-1 = SWn (0 for sensors) */
     int32_t  raw;          /* ADC input in microvolts, or sensor raw word */
     float    value;        /* SI units: V, A, degC, %RH */
 } proto_sample_t;

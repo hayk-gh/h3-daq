@@ -39,14 +39,17 @@
 #define H3DAQ_BOARD       FE_BOARD_PROTO_25V
 #define H3DAQ_BOARD_KIND  0u        /* 0 = 25 V prototype, 1 = real HV board */
 
-#define FW_VERSION        0x0003u   /* major << 8 | minor -> "0.3" */
+#define FW_VERSION        0x0005u   /* major << 8 | minor -> "0.5" */
 #define STATUS_PERIOD_MS  1000u
 #define RETRY_PERIOD_MS   2000u
 #define RH_PERIOD_MS      1000u     /* HDC302x: no faster than 1/s (self-heating) */
 #define RH_RETRY_MS       10000u
 #define I2C_TIMEOUT_MS    10u
 
+/* 1 = no ADS124S08 fitted: fake the ADC so everything above it can be tested.
+ * Set back to 0 when the real ADC is wired. */
 #define H3DAQ_SIM_ADC     1
+
 /* ADC inputs from the v3 front end (single-ended against AINCOM). */
 #define AIN_VSENSE ADS_AIN(0)
 #define AIN_ISENSE ADS_AIN(1)
@@ -100,11 +103,12 @@ static uint32_t fault_for(int rc)
 }
 
 /* ------------------------------------------------ front-end hardware glue */
+
 #if H3DAQ_SIM_ADC
 /* Pretend test: HV off for the first 10 s (so the boot zero-cal sees 0 V),
  * then the DUT voltage ramps 0 -> 25 V over 60 s and repeats. DUT = 2.49 Mohm,
  * so the current ramps 0 -> 10 uA. Each amp adds a 20 uV offset that the zero
- * calibration should remove. Uses the real gain table and range pins, so
+ * calibration should remove. Uses the real gain switches, so
  * auto-ranging, limits and unit conversion all run for real. */
 static float sim_adc_volts(uint8_t channel)
 {
@@ -113,11 +117,12 @@ static float sim_adc_volts(uint8_t channel)
     if (ms > 10000u) {
         v_dut = 25.0f * (float)((ms - 10000u) % 60000u) / 60000.0f;
     }
+    const float gain = fe_gain(&s_fe, channel, s_fe.ch[channel].sw); /* switches as set now */
     float out;
     if (channel == FE_CH_VSENSE) {
-        out = v_dut * s_fe.board.k_div * s_fe.board.v_gain[s_fe.vrange];
+        out = v_dut * s_fe.board.k_div * gain;
     } else {
-        out = (v_dut / 2.49e6f) * s_fe.board.r_shunt * s_fe.board.i_gain[s_fe.irange];
+        out = (v_dut / 2.49e6f) * s_fe.board.r_shunt * gain;
     }
     out += 20e-6f;
     return (out > 2.5f) ? 2.5f : out;   /* ADC full scale */
@@ -145,15 +150,19 @@ static int fe_hw_read_adc(void *ctx, uint8_t channel, float *volts, uint8_t *sta
     return rc;
 }
 
-static void fe_hw_set_pin(void *ctx, fe_pin_t pin, bool level)
+/* Gain switches SW1..SW7: CubeMX pin labels match the schematic's V_switch_1..7. */
+static void fe_hw_set_switch(void *ctx, uint8_t sw, bool on)
 {
     (void)ctx;
-    const GPIO_PinState st = level ? GPIO_PIN_SET : GPIO_PIN_RESET;
-    switch (pin) {
-    case FE_PIN_GS1: HAL_GPIO_WritePin(GS1_GPIO_Port, GS1_Pin, st); break;
-    case FE_PIN_GS2: HAL_GPIO_WritePin(GS2_GPIO_Port, GS2_Pin, st); break;
-    case FE_PIN_GS3: HAL_GPIO_WritePin(GS3_GPIO_Port, GS3_Pin, st); break;
-    default: break;
+    static GPIO_TypeDef *const port[FE_NUM_SW] = {
+        SW1_GPIO_Port, SW2_GPIO_Port, SW3_GPIO_Port, SW4_GPIO_Port,
+        SW5_GPIO_Port, SW6_GPIO_Port, SW7_GPIO_Port,
+    };
+    static const uint16_t pin[FE_NUM_SW] = {
+        SW1_Pin, SW2_Pin, SW3_Pin, SW4_Pin, SW5_Pin, SW6_Pin, SW7_Pin,
+    };
+    if (sw >= 1u && sw <= FE_NUM_SW) {
+        HAL_GPIO_WritePin(port[sw - 1u], pin[sw - 1u], on ? GPIO_PIN_SET : GPIO_PIN_RESET);
     }
 }
 
@@ -165,7 +174,7 @@ static void fe_hw_delay_ms(void *ctx, uint32_t ms)
 
 static const fe_io_t s_fe_io = {
     .read_adc = fe_hw_read_adc,
-    .set_pin  = fe_hw_set_pin,
+    .set_switch = fe_hw_set_switch,
     .delay_ms = fe_hw_delay_ms,
     .ctx      = NULL,
 };
@@ -218,6 +227,7 @@ static void poll_commands(void)
         }
     }
 }
+
 /* ------------------------------------------------ chamber RH / T sensors */
 
 static int i2c_hw_write(void *ctx, uint8_t addr, const uint8_t *buf, size_t n)
@@ -335,6 +345,7 @@ static void rh_cycle(void)
         }
     }
 }
+
 /* ------------------------------------------------------------ samples */
 
 static void send_sample(int ch, const fe_reading_t *r)
@@ -342,7 +353,8 @@ static void send_sample(int ch, const fe_reading_t *r)
     proto_sample_t s = {
         .timestamp_us = ads_port_micros(),
         .channel      = (ch == ACQ_V) ? PROTO_CH_VDUT : PROTO_CH_IDUT,
-        .flags        = (uint8_t)((r->range << PROTO_SF_RANGE_SHIFT) & PROTO_SF_RANGE_MASK),
+        .flags        = r->cal_ok ? 0u : PROTO_SF_CAL_INVALID,
+        .sw           = r->sw,
         .raw          = (int32_t)(r->adc_v * 1.0e6f),   /* ADC input, microvolts */
         .value        = r->value,
     };
@@ -388,6 +400,31 @@ static int measure(int ch)
 
 /* ------------------------------------------------------------ start-up */
 
+/* "offsets uV I: none=20 SW4=20 ..." for every range-list entry. */
+static void log_offsets(uint8_t ch, const char *name)
+{
+    char buf[160];
+    int len = snprintf(buf, sizeof buf, "offsets uV %s:", name);
+    const fe_chan_t *c = &s_fe.ch[ch];
+    for (uint8_t k = 0; k < c->n && len > 0 && len < (int)sizeof buf; k++) {
+        len += snprintf(&buf[len], sizeof buf - (size_t)len, " ");
+        if (c->list[k] == 0u) {
+            len += snprintf(&buf[len], sizeof buf - (size_t)len, "none");
+        }
+        for (uint8_t sw = 1u; sw <= FE_NUM_SW && len < (int)sizeof buf; sw++) {
+            if (c->list[k] & FE_SW(sw)) {
+                len += snprintf(&buf[len], sizeof buf - (size_t)len, "%sSW%u",
+                                (c->list[k] & (FE_SW(sw) - 1u)) ? "+" : "", sw);
+            }
+        }
+        if (len < (int)sizeof buf) {
+            len += snprintf(&buf[len], sizeof buf - (size_t)len, "=%ld",
+                            (long)(c->offset[fe_combo(&s_fe, ch, c->list[k])] * 1e6f));
+        }
+    }
+    app_log("%s", buf);
+}
+
 /* Bring up the ADC, then zero-calibrate the front end (HV must be off). */
 static void try_start(void)
 {
@@ -405,6 +442,7 @@ static void try_start(void)
     }
     app_log("ADS124S08 ready (ID reg 0x%02X)", s_adc.dev_id);
 #endif
+
     app_log("Zero calibration - HV must be OFF");
     rc = fe_zero_voltage(&s_fe);
     if (rc == FE_OK) {
@@ -416,12 +454,8 @@ static void try_start(void)
         s_ok = false;
         return;
     }
-    app_log("offsets uV: V[40kV]=%ld V[500V]=%ld I[1.1mA]=%ld I[130uA]=%ld I[12uA]=%ld",
-            (long)(s_fe.cal.v_offset[FE_V_40KV] * 1e6f),
-            (long)(s_fe.cal.v_offset[FE_V_500V] * 1e6f),
-            (long)(s_fe.cal.i_offset[FE_I_1MA] * 1e6f),
-            (long)(s_fe.cal.i_offset[FE_I_130UA] * 1e6f),
-            (long)(s_fe.cal.i_offset[FE_I_12UA] * 1e6f));
+    log_offsets(FE_CH_VSENSE, "V");
+    log_offsets(FE_CH_ISENSE, "I");
     s_ok = true;
 }
 
@@ -476,6 +510,7 @@ void app_loop(void)
         }
         send_status(now);
     }
+
     /* Chamber sensors: independent of the ADC, so they keep logging even
      * if the HV front end is down. */
     if (s_acq.running && (now - s_last_rh_ms) >= RH_PERIOD_MS) {

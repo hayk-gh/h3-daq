@@ -75,10 +75,11 @@ void proto_pack_sample(uint8_t out[PROTO_SAMPLE_LEN], const proto_sample_t *s)
     put_u32(&out[0], s->timestamp_us);
     out[4] = s->channel;
     out[5] = s->flags;
-    put_u32(&out[6], (uint32_t)s->raw);
+    out[6] = s->sw;
+    put_u32(&out[7], (uint32_t)s->raw);
     uint32_t f;
     memcpy(&f, &s->value, sizeof(f)); /* IEEE-754 single, little-endian */
-    put_u32(&out[10], f);
+    put_u32(&out[11], f);
 }
 
 void proto_pack_status(uint8_t out[PROTO_STATUS_LEN], const proto_status_t *s)

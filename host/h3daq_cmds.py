@@ -8,8 +8,14 @@ p n u m k, e.g. 5u = 5e-6):
     info                     firmware version, board type, divider, shunt
     start | stop             start / stop sampling
     rate V|I <Hz>            sample rate per channel, 0 = off, max 10
-    range V|I auto           auto-ranging (default)
-    range V|I <name|index>   lock a range: V: 40kV 500V   I: 1.1mA 130uA 12uA
+    sw V|I <switches>        close exactly these gain switches, auto-range off
+                               e.g.  sw I 6+7   sw I 5   sw V none
+                               (V: SW1-3, I: SW4-7; any combination)
+    ranges V|I               show the auto-range list and the switches closed now
+    ranges V|I <sw> <sw> ..  set the auto-range list (1-8 combinations,
+                               e.g.  ranges I none 4 5 6 7 6+7)
+    range V|I auto           auto-range through the list (default)
+    range V|I <index>        lock one list entry (0 = least sensitive)
     zero V|I                 zero calibration on every range (HV OFF!)
     calgain V|I <value>      known value applied now -> gain correction
     limit V|I <low> <high>   flag samples outside [low, high]
@@ -22,12 +28,13 @@ from __future__ import annotations
 
 import struct
 
-from h3daq_logger import crc16_ccitt_false, HEADER_LEN, SYNC, VERSION, RANGE_NAMES
+from h3daq_logger import crc16_ccitt_false, HEADER_LEN, SYNC, VERSION, CHANNEL_SWITCHES, sw_name
 
 CMD = {
     "PING": 0x80, "GET_INFO": 0x81, "START_ACQ": 0x82, "STOP_ACQ": 0x83,
     "SET_RATE": 0x84, "SET_RANGE": 0x85, "SELF_TEST": 0x86, "CAL_OFFSET": 0x87,
     "CAL_GAIN": 0x88, "SAVE_CAL": 0x89, "SET_LIMIT": 0x8A,
+    "SET_SWITCHES": 0x8B, "SET_RANGES": 0x8C, "GET_RANGES": 0x8D,
     "ADC_READ_REG": 0x8E, "ADC_WRITE_REG": 0x8F, "REBOOT": 0x90,
 }
 CMD_NAME = {v: k for k, v in CMD.items()}
@@ -64,15 +71,26 @@ def _channel(tok: str) -> int:
     return ch
 
 
-def _range(ch: int, tok: str) -> int:
+def _range(tok: str) -> int:
     if tok.lower() == "auto":
         return RANGE_AUTO
-    names = [n.lower() for n in RANGE_NAMES[ch]]
-    if tok.lower() in names:
-        return names.index(tok.lower())
-    if tok.isdigit() and int(tok) < len(names):
+    if tok.isdigit() and int(tok) < 8:
         return int(tok)
-    raise CommandError(f"range must be auto or one of {RANGE_NAMES[ch]}")
+    raise CommandError("range must be auto or a list index 0-7 (see 'ranges V|I')")
+
+
+def _switches(ch: int, tok: str) -> int:
+    """'none' | '6' | '6+7' | 'SW6+SW7' -> mask, checked against the channel."""
+    t = tok.lower().replace("sw", "")
+    if t in ("none", "0", "off", ""):
+        return 0
+    mask = 0
+    for part in t.split("+"):
+        if not part.isdigit() or int(part) not in CHANNEL_SWITCHES[ch]:
+            allowed = "-".join(str(n) for n in CHANNEL_SWITCHES[ch][::len(CHANNEL_SWITCHES[ch]) - 1])
+            raise CommandError(f"'{tok}': this channel's switches are SW{allowed}")
+        mask |= 1 << (int(part) - 1)
+    return mask
 
 
 def parse_command(line: str) -> tuple[int, bytes]:
@@ -102,8 +120,23 @@ def parse_command(line: str) -> tuple[int, bytes]:
         return CMD["SET_RATE"], struct.pack("<BH", _channel(args[0]), round(hz * 1000))
     if word == "range":
         need(2)
+        return CMD["SET_RANGE"], struct.pack("<BB", _channel(args[0]), _range(args[1]))
+    if word == "sw":
+        need(2)
         ch = _channel(args[0])
-        return CMD["SET_RANGE"], struct.pack("<BB", ch, _range(ch, args[1]))
+        mask = 0
+        for t in args[1:]:          # "sw I 6+7" or "sw I 6 7"
+            mask |= _switches(ch, t)
+        return CMD["SET_SWITCHES"], struct.pack("<BB", ch, mask)
+    if word == "ranges":
+        need(1)
+        ch = _channel(args[0])
+        if len(args) == 1:
+            return CMD["GET_RANGES"], struct.pack("<B", ch)
+        masks = [_switches(ch, t) for t in args[1:]]
+        if len(masks) > 8 or len(set(masks)) != len(masks):
+            raise CommandError("ranges: 1-8 different switch combinations")
+        return CMD["SET_RANGES"], struct.pack(f"<BB{len(masks)}B", ch, len(masks), *masks)
     if word == "zero":
         need(1)
         return CMD["CAL_OFFSET"], struct.pack("<B", _channel(args[0]))
@@ -150,13 +183,25 @@ def describe_response(payload: bytes) -> tuple[int, str]:
             (period,) = struct.unpack_from("<I", data)
             text += f": period {period} ms" if period else ": channel off"
         elif cmd == CMD["SET_RANGE"]:
-            text += f": range {'auto' if data[0] == RANGE_AUTO else data[0]}"
+            text += ": auto" if data[0] == RANGE_AUTO else f": entry {data[0]} ({sw_name(data[1])})"
+        elif cmd == CMD["SET_SWITCHES"]:
+            mask, gain = struct.unpack_from("<Bf", data)
+            text += f": {sw_name(mask)}, gain x{gain:.4g}"
+        elif cmd == CMD["SET_RANGES"]:
+            text += ": list " + ", ".join(sw_name(m) for m in data[1:1 + data[0]])
+        elif cmd == CMD["GET_RANGES"]:
+            auto, now, idx, n = struct.unpack_from("<BBbB", data)
+            where = f"entry {idx}" if idx >= 0 else "not in the list"
+            text += f": auto {'on' if auto else 'off'}, closed now {sw_name(now)} ({where})"
+            for k in range(n):
+                mask, gain = struct.unpack_from("<Bf", data, 4 + 5 * k)
+                text += f"\n      {k}: {sw_name(mask):<10} gain x{gain:.4g}"
         elif cmd == CMD["CAL_OFFSET"]:
-            offs = struct.unpack(f"<{len(data) // 4}f", data)
+            offs = struct.unpack_from(f"<{data[0]}f", data, 1)
             text += ": offsets " + ", ".join(f"{o * 1e6:.1f} uV" for o in offs)
         elif cmd == CMD["CAL_GAIN"]:
-            rng, factor = struct.unpack_from("<Bf", data)
-            text += f": range {rng}, factor {factor:.5f}"
+            mask, factor = struct.unpack_from("<Bf", data)
+            text += f": {sw_name(mask)}, factor {factor:.5f}"
         elif cmd == CMD["ADC_READ_REG"]:
             text += f": {data[0]:#04x}"
     return seq, text

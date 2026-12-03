@@ -30,7 +30,7 @@ from typing import Iterator, Optional
 
 # ---------------------------------------------------------------- protocol
 SYNC = b"\xAA\x55"
-VERSION = 0x01
+VERSION = 0x02  # v2: sample payload carries a gain-switch byte
 HEADER_LEN = 7
 CRC_LEN = 2
 MAX_PAYLOAD = 240
@@ -49,10 +49,14 @@ CHANNELS = {
 SF_OVERRANGE, SF_ADC_CRC, SF_LIMIT, SF_CAL_INVALID, SF_SENSOR_CRC, SF_RH = (
     0x01, 0x02, 0x04, 0x08, 0x10, 0x20)
 
-RANGE_NAMES = {
-    0x01: ["40kV", "500V"],
-    0x02: ["1.1mA", "130uA", "12uA"],
-}
+# Gain switches: bit n-1 of a mask = SWn. Must match frontend.h.
+CHANNEL_SWITCHES = {0x01: (1, 2, 3), 0x02: (4, 5, 6, 7)}
+
+
+def sw_name(mask: int) -> str:
+    """0x60 -> 'SW6+7', 0 -> 'none'."""
+    nums = [str(n) for n in range(1, 8) if mask & (1 << (n - 1))]
+    return "SW" + "+".join(nums) if nums else "none"
 
 FAULT_NAMES = [
     "ADC_TIMEOUT", "ADC_CRC", "ADC_OVERRANGE", "ADC_CONFIG_LOST", "I2C_NAK",
@@ -118,22 +122,21 @@ class Sample:
     timestamp_us: int
     channel: int
     flags: int
+    sw: int
     raw: int
     value: float
 
     @property
-    def range_index(self) -> int:
-        return (self.flags >> 6) & 0x3
+    def sw_name(self) -> str:
+        return sw_name(self.sw) if self.channel in CHANNEL_SWITCHES else ""
 
-    @property
-    def range_name(self) -> str:
-        names = RANGE_NAMES.get(self.channel)
-        return names[self.range_index] if names and self.range_index < len(names) else ""
+
+SAMPLE_LEN = 15  # ts u32, channel u8, flags u8, sw u8, raw i32, value f32
 
 
 def decode_sample(p: bytes) -> Sample:
-    ts, ch, flags, raw, value = struct.unpack("<IBBif", p[:14])
-    return Sample(ts, ch, flags, raw, value)
+    ts, ch, flags, sw, raw, value = struct.unpack("<IBBBif", p[:SAMPLE_LEN])
+    return Sample(ts, ch, flags, sw, raw, value)
 
 
 def decode_status(p: bytes) -> dict:
@@ -183,7 +186,7 @@ class SeqTracker:
 
 # ---------------------------------------------------------------- logging
 CSV_FIELDS = ["host_time", "board_time_s", "seq", "channel", "value", "unit",
-              "range", "raw", "flags", "overrange", "limit"]
+              "switches", "raw", "flags", "overrange", "limit", "cal_invalid"]
 
 
 class Logger:
@@ -234,18 +237,20 @@ class Logger:
             "channel": name,
             "value": f"{s.value:.9g}",
             "unit": unit,
-            "range": s.range_name,
+            "switches": s.sw_name,
             "raw": s.raw,
             "flags": f"{s.flags:#04x}",
             "overrange": int(bool(s.flags & SF_OVERRANGE)),
             "limit": int(bool(s.flags & SF_LIMIT)),
+            "cal_invalid": int(bool(s.flags & SF_CAL_INVALID)),
         }
         self.samples += 1
         if self.csv:
             self.csv.writerow(row)
         if not self.quiet:
             over = " OVER" if s.flags & SF_OVERRANGE else ""
-            print(f"{t:12.3f} s  {name:<10} {pretty(s.value, unit):>14}  [{s.range_name}]{over}")
+            nocal = " NOCAL" if s.flags & SF_CAL_INVALID else ""
+            print(f"{t:12.3f} s  {name:<10} {pretty(s.value, unit):>14}  [{s.sw_name}]{over}{nocal}")
         if self.plot:
             self.plot.add(name, t, s.value)
 
@@ -283,7 +288,7 @@ class LivePlot:
         self.ax_i.set_xlabel("Board time (s)")
         self.fig.tight_layout()
         self.n = 0
-        
+
     def clear(self) -> None:
         """Board restarted: its clock starts again from 0, so start a fresh plot."""
         for ts, vs in self.data.values():
