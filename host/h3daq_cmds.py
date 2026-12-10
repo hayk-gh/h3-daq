@@ -23,6 +23,10 @@ p n u m k, e.g. 5u = 5e-6):
     adc auto|ext|int         which ADC to use: auto = ADS124S08, falling back to
                                the STM32's internal ADC if it fails (default);
                                restarts the ADC and re-zeroes (HV OFF!)
+    save                     store settings + calibration in flash (kept after
+                               reset; saved zero offsets are used at boot
+                               instead of re-zeroing)
+    save clear               erase them (defaults at next boot)
     reg <addr>               read an ADS124S08 register (hex ok: 0x09)
     reg <addr> <value>       write an ADS124S08 register
     reboot
@@ -169,6 +173,12 @@ def parse_command(line: str) -> tuple[int, bytes]:
         if args[0].lower() not in modes:
             raise CommandError("adc: use auto, ext or int")
         return CMD["SET_ADC"], bytes([modes[args[0].lower()]])
+    if word == "save":
+        if not args:
+            return CMD["SAVE_CAL"], b""
+        if args[0].lower() == "clear":
+            return CMD["SAVE_CAL"], b"\x00"
+        raise CommandError("save: use 'save' or 'save clear'")
     if word == "reboot":
         return CMD["REBOOT"], b""
     if word == "selftest":
@@ -192,6 +202,8 @@ def describe_response(payload: bytes) -> tuple[int, str]:
             if len(data) > 11:
                 adc = {0: "none yet", 1: "ADS124S08", 2: "internal (STM32)"}.get(data[11], data[11])
                 text += f", ADC {adc}"
+        elif cmd == CMD["SAVE_CAL"]:
+            text += ": erased - defaults at next boot" if data[0] else ": saved to flash"
         elif cmd == CMD["SET_ADC"]:
             text += ": " + {0: "auto", 1: "ext", 2: "int"}.get(data[0], str(data[0])) + \
                     " - restarting ADC + zero cal"

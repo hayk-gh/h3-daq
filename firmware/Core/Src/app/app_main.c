@@ -13,8 +13,14 @@
  *   SHT85   on I2C3, 0x44      SHT41 on I2C1, 0x44 (own bus: same fixed address)
  *   HDC3022 on I2C3, 0x46      A missing sensor is retried every 10 s.
  *
- * At boot the front end is zero-calibrated: HV MUST BE OFF when the board
- * powers up or resets.
+ * Settings + calibration: "save" (SAVE_CAL) stores them in the last flash page
+ * (settings.h); they are loaded at boot. With saved calibration for the ADC in
+ * use, the board does NOT re-zero at start-up, so a reset during an HV test
+ * keeps the right offsets. Without it, the front end is zero-calibrated at
+ * start-up: HV MUST BE OFF then.
+ *
+ * Watchdog (IWDG, ~4 s): if the firmware hangs, the board resets and the
+ * first status frame reports WATCHDOG_RESET. Paused while halted in the debugger.
  *
  * ADC: the ADS124S08 is the primary ADC. In AUTO mode (default) the board
  * falls back to the STM32's own ADC1 (Vsense PA0, Isense PA1) after the
@@ -33,6 +39,8 @@
 #include "main.h"
 #include "i2c.h"
 #include "app/adc_internal.h"
+#include "app/flash_store.h"
+#include "app/settings.h"
 #include "app/ads124s08.h"
 #include "app/ads124s08_port_stm32.h"
 #include "app/cmd.h"
@@ -46,12 +54,13 @@
 #define H3DAQ_BOARD       FE_BOARD_PROTO_25V
 #define H3DAQ_BOARD_KIND  0u        /* 0 = 25 V prototype, 1 = real HV board */
 
-#define FW_VERSION        0x0006u   /* major << 8 | minor -> "0.6" */
+#define FW_VERSION        0x0007u   /* major << 8 | minor -> "0.7" */
 #define STATUS_PERIOD_MS  1000u
 #define RETRY_PERIOD_MS   2000u
 #define RH_PERIOD_MS      1000u     /* HDC302x: no faster than 1/s (self-heating) */
 #define RH_RETRY_MS       10000u
 #define I2C_TIMEOUT_MS    10u
+#define H3DAQ_WATCHDOG    1         /* 0 = no watchdog (e.g. long debug sessions) */
 #define EXT_TRIES         3u        /* ADS124S08 start attempts before AUTO falls back */
 
 /* 1 = no ADS124S08 fitted: fake the ADC so everything above it can be tested.
@@ -80,6 +89,35 @@ static uint32_t s_last_rh_retry_ms;
 static uint8_t  s_adc_req    = CMD_ADC_AUTO;   /* mode asked for (CMD_ADC_*) */
 static uint8_t  s_adc_in_use = CMD_ADC_NONE;   /* ADC actually running */
 static uint8_t  s_ext_fails;                   /* ADS124S08 start failures in a row */
+static uint8_t  s_cal_adc    = CMD_ADC_NONE;   /* ADC the offsets in RAM belong to */
+static bool     s_force_zero;                  /* next start re-zeroes (SET_ADC) */
+static settings_t s_saved;                     /* settings image from flash */
+static bool     s_saved_ok;
+
+/* ------------------------------------------------------------ watchdog */
+
+static void wdg_kick(void)
+{
+#if H3DAQ_WATCHDOG
+    IWDG->KR = 0xAAAAu;
+#endif
+}
+
+/* IWDG from the 32 kHz LSI: /256 -> 125 Hz, reload 500 -> ~4 s. */
+static void wdg_start(void)
+{
+#if H3DAQ_WATCHDOG
+    DBGMCU->APB1FZR1 |= DBGMCU_APB1FZR1_DBG_IWDG_STOP;   /* stop it at breakpoints */
+    IWDG->KR  = 0xCCCCu;                /* start (also turns on the LSI) */
+    IWDG->KR  = 0x5555u;                /* unlock PR/RLR */
+    IWDG->PR  = 6u;                     /* /256 */
+    IWDG->RLR = 500u;
+    const uint32_t t0 = HAL_GetTick();
+    while (IWDG->SR != 0u && (HAL_GetTick() - t0) < 100u) {
+    }
+    IWDG->KR = 0xAAAAu;
+#endif
+}
 
 /* ------------------------------------------------------------ logging */
 
@@ -143,6 +181,7 @@ static float sim_adc_volts(uint8_t channel)
 static int fe_hw_read_adc(void *ctx, uint8_t channel, float *volts, uint8_t *status)
 {
     (void)ctx;
+    wdg_kick();                         /* zero cal can take seconds */
 #if H3DAQ_SIM_ADC
     *volts = sim_adc_volts(channel);
     *status = 0u;
@@ -184,6 +223,7 @@ static void fe_hw_set_switch(void *ctx, uint8_t sw, bool on)
 static void fe_hw_delay_ms(void *ctx, uint32_t ms)
 {
     (void)ctx;
+    wdg_kick();
     HAL_Delay(ms);
 }
 
@@ -227,6 +267,7 @@ static int hw_set_adc_mode(void *ctx, uint8_t mode)
     (void)ctx;
     s_adc_req    = mode;
     s_adc_in_use = CMD_ADC_NONE;
+    s_force_zero = true;
     s_ext_fails  = 0u;
     s_ok         = false;
     s_last_retry_ms = HAL_GetTick() - RETRY_PERIOD_MS;   /* retry right away */
@@ -239,12 +280,42 @@ static uint8_t hw_adc_in_use(void *ctx)
     return s_adc_in_use;
 }
 
+/* SAVE_CAL: store settings + calibration (or erase them). */
+static int hw_save_settings(void *ctx, bool erase)
+{
+    (void)ctx;
+    int rc;
+    if (erase) {
+        rc = flash_store_erase();
+        if (rc == FLASH_STORE_OK) {
+            s_saved_ok = false;
+            app_log("Saved settings erased - defaults at next boot");
+        }
+    } else {
+        /* Calibration is only saved if it belongs to the ADC running now. */
+        const uint8_t cal = (s_ok && s_cal_adc == s_adc_in_use) ? s_adc_in_use : CMD_ADC_NONE;
+        settings_capture(&s_saved, &s_fe, &s_acq, s_adc_req, cal);
+        rc = flash_store_write(&s_saved, sizeof s_saved);
+        s_saved_ok = (rc == FLASH_STORE_OK);
+        if (s_saved_ok) {
+            app_log("Settings saved%s", (cal != CMD_ADC_NONE) ?
+                    (cal == CMD_ADC_INT ? " (cal: internal ADC)" : " (cal: ADS124S08)") :
+                    " (no calibration - ADC not running)");
+        }
+    }
+    if (rc != FLASH_STORE_OK) {
+        app_log("flash write failed (%d)", rc);
+    }
+    return rc;
+}
+
 static const cmd_hw_t s_cmd_hw = {
     .adc_read_reg  = hw_adc_read_reg,
     .adc_write_reg = hw_adc_write_reg,
     .reboot        = hw_reboot,
     .set_adc_mode  = hw_set_adc_mode,
     .adc_in_use    = hw_adc_in_use,
+    .save_settings = hw_save_settings,
     .ctx           = NULL,
 };
 
@@ -515,17 +586,30 @@ static void try_start(void)
     }
 #endif
 
-    app_log("Zero calibration - HV must be OFF");
-    rc = fe_zero_voltage(&s_fe);
-    if (rc == FE_OK) {
-        rc = fe_zero_current(&s_fe);
+    /* Offsets: keep the ones already measured on this ADC (restart after a
+     * read error), else load saved ones, else zero now (HV must be off). */
+    if (!s_force_zero && s_cal_adc == s_adc_in_use) {
+        app_log("Keeping the zero offsets measured earlier");
+    } else if (!s_force_zero && s_saved_ok && settings_apply_cal(&s_saved, &s_fe, s_adc_in_use)) {
+        app_log("Using saved calibration from flash - no zero at start-up");
+    } else {
+        if (s_saved_ok && s_saved.cal_adc != CMD_ADC_NONE && s_saved.cal_adc != s_adc_in_use) {
+            app_log("Saved calibration is for the other ADC - not used");
+        }
+        app_log("Zero calibration - HV must be OFF");
+        rc = fe_zero_voltage(&s_fe);
+        if (rc == FE_OK) {
+            rc = fe_zero_current(&s_fe);
+        }
+        if (rc != FE_OK) {
+            app_log("zero cal failed: %s (%d)", ads_strerror(rc), rc);
+            s_faults |= fault_for(rc) | PROTO_F_CAL_INVALID;
+            start_failed(ext);
+            return;
+        }
     }
-    if (rc != FE_OK) {
-        app_log("zero cal failed: %s (%d)", ads_strerror(rc), rc);
-        s_faults |= fault_for(rc) | PROTO_F_CAL_INVALID;
-        start_failed(ext);
-        return;
-    }
+    s_cal_adc    = s_adc_in_use;
+    s_force_zero = false;
     log_offsets(FE_CH_VSENSE, "V");
     log_offsets(FE_CH_ISENSE, "I");
     if (ext) {
@@ -545,8 +629,24 @@ void app_init(void)
     link_init();
 
     app_log("H3-DAQ firmware %u.%u boot", FW_VERSION >> 8, FW_VERSION & 0xFFu);
+    if (RCC->CSR & RCC_CSR_IWDGRSTF) {
+        app_log("Reset by the WATCHDOG - firmware hung");
+        s_faults |= PROTO_F_WATCHDOG_RESET;
+    }
+    RCC->CSR |= RCC_CSR_RMVF;             /* clear the reset-cause flags */
+    wdg_start();
+
     const fe_board_t board = H3DAQ_BOARD;
     fe_init(&s_fe, &s_fe_io, &board);     /* least sensitive ranges first */
+
+    flash_store_read(&s_saved, sizeof s_saved);
+    s_saved_ok = settings_valid(&s_saved);
+    if (s_saved_ok) {
+        const int bad = settings_apply(&s_saved, &s_fe, &s_acq, &s_adc_req);
+        app_log("Settings loaded from flash%s", bad ? " (some entries invalid - defaults used)" : "");
+    } else {
+        app_log("No saved settings - defaults");
+    }
 
     s_cmd = (cmd_ctx_t){
         .acq        = &s_acq,
@@ -566,6 +666,7 @@ void app_init(void)
 
 void app_loop(void)
 {
+    wdg_kick();
     poll_commands();
 
     const uint32_t now = HAL_GetTick();

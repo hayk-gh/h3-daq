@@ -234,8 +234,14 @@ void cmd_dispatch(cmd_ctx_t *c, const proto_frame_t *f)
         break;
 
     case CMD_SELF_TEST:
-    case CMD_SAVE_CAL:
         result = CMD_NOT_SUPPORTED;
+        break;
+
+    case CMD_SAVE_CAL:
+        if (c->hw->save_settings == NULL) { result = CMD_NOT_SUPPORTED; break; }
+        if (n > 1u || (n == 1u && p[0] != 0u)) { result = CMD_BAD_ARG; break; }
+        if (c->hw->save_settings(c->hw->ctx, n == 1u) != 0) { result = CMD_HW_FAULT; break; }
+        *w++ = (n == 1u) ? 1u : 0u;     /* 0 = saved, 1 = erased */
         break;
 
     default:

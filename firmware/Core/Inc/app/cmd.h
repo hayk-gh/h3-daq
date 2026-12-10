@@ -17,7 +17,8 @@
  *   0x87 CAL_OFFSET    ch u8                      -> n u8, offset f32 per list entry  (HV OFF!)
  *   0x88 CAL_GAIN      ch u8, ref f32             -> sw u8, factor f32  (known input applied,
  *                                                    corrects the switches closed now)
- *   0x89 SAVE_CAL      -                          -> NOT_SUPPORTED (flash storage comes later)
+ *   0x89 SAVE_CAL      -  or  0x00                -> erased u8  (no payload: save settings +
+ *                                                    calibration to flash; 0x00: erase them)
  *   0x8A SET_LIMIT     ch u8, low f32, high f32   -> -   (low == high turns the limit off)
  *   0x8B SET_SWITCHES  ch u8, sw u8               -> sw u8, gain f32  (any combination of the
  *                                                    channel's switches; turns auto-range off)
@@ -104,6 +105,7 @@ typedef struct {
     void (*reboot)(void *ctx);        /* called after the response is sent */
     int  (*set_adc_mode)(void *ctx, uint8_t mode);   /* CMD_ADC_*; 0 = accepted */
     uint8_t (*adc_in_use)(void *ctx);                /* CMD_ADC_NONE / _EXT / _INT */
+    int  (*save_settings)(void *ctx, bool erase);    /* 0 = done; NULL = not supported */
     void *ctx;
 } cmd_hw_t;
 
