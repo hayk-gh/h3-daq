@@ -20,6 +20,9 @@ p n u m k, e.g. 5u = 5e-6):
     calgain V|I <value>      known value applied now -> gain correction
     limit V|I <low> <high>   flag samples outside [low, high]
     limit V|I off
+    adc auto|ext|int         which ADC to use: auto = ADS124S08, falling back to
+                               the STM32's internal ADC if it fails (default);
+                               restarts the ADC and re-zeroes (HV OFF!)
     reg <addr>               read an ADS124S08 register (hex ok: 0x09)
     reg <addr> <value>       write an ADS124S08 register
     reboot
@@ -36,6 +39,7 @@ CMD = {
     "CAL_GAIN": 0x88, "SAVE_CAL": 0x89, "SET_LIMIT": 0x8A,
     "SET_SWITCHES": 0x8B, "SET_RANGES": 0x8C, "GET_RANGES": 0x8D,
     "ADC_READ_REG": 0x8E, "ADC_WRITE_REG": 0x8F, "REBOOT": 0x90,
+    "SET_ADC": 0x91,
 }
 CMD_NAME = {v: k for k, v in CMD.items()}
 RESULT = {0: "OK", 1: "BAD_ARG", 2: "BUSY", 3: "HW_FAULT", 4: "NOT_SUPPORTED", 5: "UNKNOWN"}
@@ -159,6 +163,12 @@ def parse_command(line: str) -> tuple[int, bytes]:
         if len(args) == 1:
             return CMD["ADC_READ_REG"], struct.pack("<B", addr)
         return CMD["ADC_WRITE_REG"], struct.pack("<BB", addr, int(args[1], 0))
+    if word == "adc":
+        need(1)
+        modes = {"auto": 0, "ext": 1, "int": 2}
+        if args[0].lower() not in modes:
+            raise CommandError("adc: use auto, ext or int")
+        return CMD["SET_ADC"], bytes([modes[args[0].lower()]])
     if word == "reboot":
         return CMD["REBOOT"], b""
     if word == "selftest":
@@ -179,6 +189,12 @@ def describe_response(payload: bytes) -> tuple[int, str]:
             fw, board, k, r = struct.unpack_from("<HBff", data)
             kind = "25 V prototype" if board == 0 else "HV board"
             text += f": fw {fw >> 8}.{fw & 0xFF}, {kind}, divider {k:.6g}, shunt {r:g} ohm"
+            if len(data) > 11:
+                adc = {0: "none yet", 1: "ADS124S08", 2: "internal (STM32)"}.get(data[11], data[11])
+                text += f", ADC {adc}"
+        elif cmd == CMD["SET_ADC"]:
+            text += ": " + {0: "auto", 1: "ext", 2: "int"}.get(data[0], str(data[0])) + \
+                    " - restarting ADC + zero cal"
         elif cmd == CMD["SET_RATE"]:
             (period,) = struct.unpack_from("<I", data)
             text += f": period {period} ms" if period else ": channel off"

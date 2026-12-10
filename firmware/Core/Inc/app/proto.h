@@ -50,7 +50,8 @@
 #define PROTO_SF_CAL_INVALID  0x08u
 #define PROTO_SF_SENSOR_CRC   0x10u
 #define PROTO_SF_RH           0x20u
-/* bits 7:6 reserved */
+#define PROTO_SF_INTERNAL_ADC 0x40u   /* measured with the STM32's ADC, not the ADS124S08 */
+/* bit 7 reserved */
 
 /* Board fault flags (u32, status frame) */
 #define PROTO_F_ADC_TIMEOUT     (1u << 0)

@@ -7,7 +7,8 @@
  *
  * Command payloads (little-endian). "ch" = channel ID 0x01 (V_DUT) or 0x02 (I_DUT).
  *   0x80 PING          -                          -> -
- *   0x81 GET_INFO      -                          -> fw u16, board u8, k_div f32, r_shunt f32
+ *   0x81 GET_INFO      -                          -> fw u16, board u8, k_div f32, r_shunt f32,
+ *                                                    adc u8 (CMD_ADC_*: which ADC is in use)
  *   0x82 START_ACQ     -                          -> -
  *   0x83 STOP_ACQ      -                          -> -
  *   0x84 SET_RATE      ch u8, rate_mHz u16        -> period_ms u32   (0 = channel off, max 10 Hz)
@@ -28,6 +29,8 @@
  *   0x8E ADC_READ_REG  addr u8                    -> value u8
  *   0x8F ADC_WRITE_REG addr u8, value u8          -> -
  *   0x90 REBOOT        -                          -> -   (response sent, then reset)
+ *   0x91 SET_ADC       mode u8                    -> mode u8  (CMD_ADC_AUTO / _EXT / _INT;
+ *                                                    restarts the ADC and re-zeroes - HV OFF!)
  */
 #ifndef APP_CMD_H
 #define APP_CMD_H
@@ -56,6 +59,13 @@
 #define CMD_ADC_READ_REG  0x8Eu
 #define CMD_ADC_WRITE_REG 0x8Fu
 #define CMD_REBOOT        0x90u
+#define CMD_SET_ADC       0x91u
+
+/* ADC modes (SET_ADC) and the ADC in use (GET_INFO). */
+#define CMD_ADC_AUTO      0u      /* ADS124S08, fall back to the internal ADC */
+#define CMD_ADC_EXT       1u      /* ADS124S08 only */
+#define CMD_ADC_INT       2u      /* STM32 internal ADC only */
+#define CMD_ADC_NONE      0u      /* GET_INFO: no ADC working yet */
 
 /* Result codes */
 #define CMD_OK            0u
@@ -92,6 +102,8 @@ typedef struct {
     int  (*adc_read_reg)(void *ctx, uint8_t addr, uint8_t *val);
     int  (*adc_write_reg)(void *ctx, uint8_t addr, uint8_t val);
     void (*reboot)(void *ctx);        /* called after the response is sent */
+    int  (*set_adc_mode)(void *ctx, uint8_t mode);   /* CMD_ADC_*; 0 = accepted */
+    uint8_t (*adc_in_use)(void *ctx);                /* CMD_ADC_NONE / _EXT / _INT */
     void *ctx;
 } cmd_hw_t;
 

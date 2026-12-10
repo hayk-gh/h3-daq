@@ -91,6 +91,7 @@ void cmd_dispatch(cmd_ctx_t *c, const proto_frame_t *f)
         *w++ = c->board_kind;
         w = wr_f32(w, c->fe->board.k_div);
         w = wr_f32(w, c->fe->board.r_shunt);
+        *w++ = (c->hw->adc_in_use != NULL) ? c->hw->adc_in_use(c->hw->ctx) : CMD_ADC_NONE;
         break;
 
     case CMD_START_ACQ:
@@ -222,6 +223,15 @@ void cmd_dispatch(cmd_ctx_t *c, const proto_frame_t *f)
         respond(c, f, CMD_OK, NULL, 0);
         c->hw->reboot(c->hw->ctx);
         return;
+
+    case CMD_SET_ADC:
+        if (n < 1u || p[0] > CMD_ADC_INT || c->hw->set_adc_mode == NULL ||
+            c->hw->set_adc_mode(c->hw->ctx, p[0]) != 0) {
+            result = CMD_BAD_ARG;
+            break;
+        }
+        *w++ = p[0];
+        break;
 
     case CMD_SELF_TEST:
     case CMD_SAVE_CAL:

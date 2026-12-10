@@ -46,8 +46,8 @@ CHANNELS = {
     0x12: ("HDC3022", ""),
 }
 
-SF_OVERRANGE, SF_ADC_CRC, SF_LIMIT, SF_CAL_INVALID, SF_SENSOR_CRC, SF_RH = (
-    0x01, 0x02, 0x04, 0x08, 0x10, 0x20)
+SF_OVERRANGE, SF_ADC_CRC, SF_LIMIT, SF_CAL_INVALID, SF_SENSOR_CRC, SF_RH, SF_INTERNAL_ADC = (
+    0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40)
 
 # Gain switches: bit n-1 of a mask = SWn. Must match frontend.h.
 CHANNEL_SWITCHES = {0x01: (1, 2, 3), 0x02: (4, 5, 6, 7)}
@@ -186,11 +186,13 @@ class SeqTracker:
 
 # ---------------------------------------------------------------- logging
 CSV_FIELDS = ["host_time", "board_time_s", "seq", "channel", "value", "unit",
-              "switches", "raw", "flags", "overrange", "limit", "cal_invalid"]
+              "switches", "raw", "flags", "overrange", "limit", "cal_invalid", "internal_adc"]
 
 
 class Logger:
-    def __init__(self, csv_path: Optional[str], plot: bool, quiet: bool) -> None:
+    def __init__(self, csv_path: Optional[str], plot: bool, quiet: bool,
+                 show_adc: bool = False) -> None:
+        self.show_adc = show_adc
         self.unwrap = Unwrapper()
         self.seq = SeqTracker()
         self.quiet = quiet
@@ -243,6 +245,7 @@ class Logger:
             "overrange": int(bool(s.flags & SF_OVERRANGE)),
             "limit": int(bool(s.flags & SF_LIMIT)),
             "cal_invalid": int(bool(s.flags & SF_CAL_INVALID)),
+            "internal_adc": int(bool(s.flags & SF_INTERNAL_ADC)),
         }
         self.samples += 1
         if self.csv:
@@ -250,7 +253,11 @@ class Logger:
         if not self.quiet:
             over = " OVER" if s.flags & SF_OVERRANGE else ""
             nocal = " NOCAL" if s.flags & SF_CAL_INVALID else ""
-            print(f"{t:12.3f} s  {name:<10} {pretty(s.value, unit):>14}  [{s.sw_name}]{over}{nocal}")
+            nocal += " INT" if s.flags & SF_INTERNAL_ADC else ""
+            shown = pretty(s.value, unit)
+            if self.show_adc and s.channel in CHANNEL_SWITCHES:
+                shown = f"adc {s.raw / 1e6:.6f} V"   # voltage at the ADC pin, no front-end math
+            print(f"{t:12.3f} s  {name:<10} {shown:>14}  [{s.sw_name}]{over}{nocal}")
         if self.plot:
             self.plot.add(name, t, s.value)
 
@@ -366,6 +373,8 @@ def main(argv: Optional[list] = None) -> int:
     ap.add_argument("--raw-out", help="also save every received byte to this file")
     ap.add_argument("--plot", action="store_true", help="live plot (needs matplotlib)")
     ap.add_argument("--quiet", action="store_true", help="don't print each sample")
+    ap.add_argument("--adc", action="store_true",
+                    help="print V/I as the raw voltage at the ADC pin (bench tests without the front end)")
     ap.add_argument("--cmd", action="append", default=[], metavar="TEXT",
                     help='command to send at start, e.g. "rate I 2" (repeatable)')
     ap.add_argument("-i", "--interactive", action="store_true",
@@ -379,7 +388,7 @@ def main(argv: Optional[list] = None) -> int:
         csv_path = None
 
     parser = FrameParser()
-    log = Logger(csv_path, args.plot, args.quiet)
+    log = Logger(csv_path, args.plot, args.quiet, args.adc)
     raw_out = open(args.raw_out, "wb") if args.raw_out else None
     try:
         if args.replay:

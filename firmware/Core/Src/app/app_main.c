@@ -16,6 +16,12 @@
  * At boot the front end is zero-calibrated: HV MUST BE OFF when the board
  * powers up or resets.
  *
+ * ADC: the ADS124S08 is the primary ADC. In AUTO mode (default) the board
+ * falls back to the STM32's own ADC1 (Vsense PA0, Isense PA1) after the
+ * ADS124S08 fails to start EXT_TRIES times in a row. Samples taken with the
+ * internal ADC carry PROTO_SF_INTERNAL_ADC. The host can force a mode with
+ * SET_ADC ("adc auto|ext|int" in the logger).
+ *
  * LED LD2: slow blink (1 Hz) = running
  *          fast blink (5 Hz) = ADC not found / error (retries every 2 s)
  */
@@ -26,6 +32,7 @@
 
 #include "main.h"
 #include "i2c.h"
+#include "app/adc_internal.h"
 #include "app/ads124s08.h"
 #include "app/ads124s08_port_stm32.h"
 #include "app/cmd.h"
@@ -39,16 +46,17 @@
 #define H3DAQ_BOARD       FE_BOARD_PROTO_25V
 #define H3DAQ_BOARD_KIND  0u        /* 0 = 25 V prototype, 1 = real HV board */
 
-#define FW_VERSION        0x0005u   /* major << 8 | minor -> "0.5" */
+#define FW_VERSION        0x0006u   /* major << 8 | minor -> "0.6" */
 #define STATUS_PERIOD_MS  1000u
 #define RETRY_PERIOD_MS   2000u
 #define RH_PERIOD_MS      1000u     /* HDC302x: no faster than 1/s (self-heating) */
 #define RH_RETRY_MS       10000u
 #define I2C_TIMEOUT_MS    10u
+#define EXT_TRIES         3u        /* ADS124S08 start attempts before AUTO falls back */
 
 /* 1 = no ADS124S08 fitted: fake the ADC so everything above it can be tested.
  * Set back to 0 when the real ADC is wired. */
-#define H3DAQ_SIM_ADC     1
+#define H3DAQ_SIM_ADC     0
 
 /* ADC inputs from the v3 front end (single-ended against AINCOM). */
 #define AIN_VSENSE ADS_AIN(0)
@@ -69,6 +77,9 @@ static uint32_t s_last_retry_ms;
 static uint32_t s_last_blink_ms;
 static uint32_t s_last_rh_ms;
 static uint32_t s_last_rh_retry_ms;
+static uint8_t  s_adc_req    = CMD_ADC_AUTO;   /* mode asked for (CMD_ADC_*) */
+static uint8_t  s_adc_in_use = CMD_ADC_NONE;   /* ADC actually running */
+static uint8_t  s_ext_fails;                   /* ADS124S08 start failures in a row */
 
 /* ------------------------------------------------------------ logging */
 
@@ -138,6 +149,10 @@ static int fe_hw_read_adc(void *ctx, uint8_t channel, float *volts, uint8_t *sta
     HAL_Delay(50);                      /* one 20 SPS conversion */
     return ADS_OK;
 #endif
+    if (s_adc_in_use == CMD_ADC_INT) {
+        *status = 0u;
+        return adci_read(channel, volts);
+    }
     const uint8_t ain = (channel == FE_CH_VSENSE) ? AIN_VSENSE : AIN_ISENSE;
     int rc = ads_select(&s_adc, ain, ADS_AINCOM, 1u); /* gain 1 = PGA bypassed */
     int32_t code = 0;
@@ -206,10 +221,30 @@ static void hw_reboot(void *ctx)
     NVIC_SystemReset();
 }
 
+/* SET_ADC: restart the ADC in the new mode (and re-zero) on the next loop. */
+static int hw_set_adc_mode(void *ctx, uint8_t mode)
+{
+    (void)ctx;
+    s_adc_req    = mode;
+    s_adc_in_use = CMD_ADC_NONE;
+    s_ext_fails  = 0u;
+    s_ok         = false;
+    s_last_retry_ms = HAL_GetTick() - RETRY_PERIOD_MS;   /* retry right away */
+    return 0;
+}
+
+static uint8_t hw_adc_in_use(void *ctx)
+{
+    (void)ctx;
+    return s_adc_in_use;
+}
+
 static const cmd_hw_t s_cmd_hw = {
     .adc_read_reg  = hw_adc_read_reg,
     .adc_write_reg = hw_adc_write_reg,
     .reboot        = hw_reboot,
+    .set_adc_mode  = hw_set_adc_mode,
+    .adc_in_use    = hw_adc_in_use,
     .ctx           = NULL,
 };
 
@@ -320,6 +355,10 @@ static void rh_cycle(void)
             any |= started[k];
             if (rc != RH_OK) {
                 s_faults |= rh_fault(rc);
+                if (rc == RH_ERR_NAK) {
+                    s_rh[k].dev.present = false;   /* unplugged? retry later */
+                    app_log("%s stopped answering", s_rh[k].name);
+                }
             }
         }
     }
@@ -353,7 +392,8 @@ static void send_sample(int ch, const fe_reading_t *r)
     proto_sample_t s = {
         .timestamp_us = ads_port_micros(),
         .channel      = (ch == ACQ_V) ? PROTO_CH_VDUT : PROTO_CH_IDUT,
-        .flags        = r->cal_ok ? 0u : PROTO_SF_CAL_INVALID,
+        .flags        = (uint8_t)((r->cal_ok ? 0u : PROTO_SF_CAL_INVALID) |
+                                  (s_adc_in_use == CMD_ADC_INT ? PROTO_SF_INTERNAL_ADC : 0u)),
         .sw           = r->sw,
         .raw          = (int32_t)(r->adc_v * 1.0e6f),   /* ADC input, microvolts */
         .value        = r->value,
@@ -391,7 +431,7 @@ static int measure(int ch)
         return rc;
     }
     send_sample(ch, &r);
-    if (r.adc_status & ADS_STATUS_FL_POR) {
+    if (s_adc_in_use == CMD_ADC_EXT && (r.adc_status & ADS_STATUS_FL_POR)) {
         app_log("ADC reset itself - re-initialising");
         return ADS_ERR_NOT_READY;
     }
@@ -425,22 +465,54 @@ static void log_offsets(uint8_t ch, const char *name)
     app_log("%s", buf);
 }
 
+/* A start attempt failed. In AUTO mode, give up on the ADS124S08 after
+ * EXT_TRIES failures in a row; the next retry then uses the internal ADC. */
+static void start_failed(bool was_ext)
+{
+    s_ok = false;
+    s_adc_in_use = CMD_ADC_NONE;
+    if (!was_ext || s_ext_fails >= EXT_TRIES) {
+        return;
+    }
+    s_ext_fails++;
+    if (s_adc_req == CMD_ADC_AUTO && s_ext_fails == EXT_TRIES) {
+        app_log("ADS124S08 failed %u times - switching to the internal ADC", EXT_TRIES);
+    }
+}
+
 /* Bring up the ADC, then zero-calibrate the front end (HV must be off). */
 static void try_start(void)
 {
+    int rc;
 #if H3DAQ_SIM_ADC
     app_log("SIMULATED ADC - test values only, no ADS124S08");
-    int rc;
+    const bool ext = true;
+    s_adc_in_use = CMD_ADC_EXT;
 #else
-    const ads_cfg_t cfg = ADS_CFG_DEFAULT;
-    int rc = ads_init(&s_adc, s_adc_io, &cfg);
-    if (rc != ADS_OK) {
-        app_log("ADS124S08 init failed: %s (%d)", ads_strerror(rc), rc);
-        s_faults |= fault_for(rc);
-        s_ok = false;
-        return;
+    const bool ext = (s_adc_req == CMD_ADC_EXT) ||
+                     (s_adc_req == CMD_ADC_AUTO && s_ext_fails < EXT_TRIES);
+    if (ext) {
+        const ads_cfg_t cfg = ADS_CFG_DEFAULT;
+        rc = ads_init(&s_adc, s_adc_io, &cfg);
+        if (rc != ADS_OK) {
+            app_log("ADS124S08 init failed: %s (%d)", ads_strerror(rc), rc);
+            s_faults |= fault_for(rc);
+            start_failed(true);
+            return;
+        }
+        app_log("ADS124S08 ready (ID reg 0x%02X)", s_adc.dev_id);
+        s_adc_in_use = CMD_ADC_EXT;
+    } else {
+        rc = adci_init();
+        if (rc != ADCI_OK) {
+            app_log("internal ADC calibration failed (%d)", rc);
+            s_faults |= PROTO_F_ADC_TIMEOUT;
+            start_failed(false);
+            return;
+        }
+        app_log("Using the internal ADC (STM32, Vsense PA0, Isense PA1) - lower precision");
+        s_adc_in_use = CMD_ADC_INT;
     }
-    app_log("ADS124S08 ready (ID reg 0x%02X)", s_adc.dev_id);
 #endif
 
     app_log("Zero calibration - HV must be OFF");
@@ -451,11 +523,14 @@ static void try_start(void)
     if (rc != FE_OK) {
         app_log("zero cal failed: %s (%d)", ads_strerror(rc), rc);
         s_faults |= fault_for(rc) | PROTO_F_CAL_INVALID;
-        s_ok = false;
+        start_failed(ext);
         return;
     }
     log_offsets(FE_CH_VSENSE, "V");
     log_offsets(FE_CH_ISENSE, "I");
+    if (ext) {
+        s_ext_fails = 0u;
+    }
     s_ok = true;
 }
 
@@ -544,7 +619,7 @@ void app_loop(void)
         if (rc != FE_OK) {
             app_log("measure failed: %s (%d)", ads_strerror(rc), rc);
             s_faults |= fault_for(rc);
-            s_ok = false;               /* re-init ADC + re-zero on next retry */
+            start_failed(s_adc_in_use == CMD_ADC_EXT);   /* re-init + re-zero on retry */
             s_last_retry_ms = now;
             return;
         }
