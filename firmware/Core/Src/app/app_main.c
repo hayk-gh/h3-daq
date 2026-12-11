@@ -54,7 +54,7 @@
 #define H3DAQ_BOARD       FE_BOARD_PROTO_25V
 #define H3DAQ_BOARD_KIND  0u        /* 0 = 25 V prototype, 1 = real HV board */
 
-#define FW_VERSION        0x0007u   /* major << 8 | minor -> "0.7" */
+#define FW_VERSION        0x0008u   /* major << 8 | minor -> "0.8" */
 #define STATUS_PERIOD_MS  1000u
 #define RETRY_PERIOD_MS   2000u
 #define RH_PERIOD_MS      1000u     /* HDC302x: no faster than 1/s (self-heating) */
@@ -69,7 +69,7 @@
 
 /* ADC inputs from the v3 front end (single-ended against AINCOM). */
 #define AIN_VSENSE ADS_AIN(0)
-#define AIN_ISENSE ADS_AIN(1)
+#define AIN_ISENSE ADS_AIN(8)
 
 static ads124s08_t s_adc;
 static const ads124s08_io_t *s_adc_io;
@@ -137,6 +137,21 @@ static void app_log(const char *fmt, ...)
 int __io_putchar(int ch)
 {
     return ch;
+}
+
+/* After a CRC mismatch, log the raw frame so the CRC rule can be checked. */
+static void log_crc_frame(int rc)
+{
+    if (rc != ADS_ERR_CRC || s_adc.last_frame_len == 0u) {
+        return;
+    }
+    const uint8_t *f = s_adc.last_frame;
+    char buf[48];
+    int len = snprintf(buf, sizeof buf, "ADC frame:");
+    for (uint8_t i = 0; i < s_adc.last_frame_len && len > 0 && len < (int)sizeof buf; i++) {
+        len += snprintf(&buf[len], sizeof buf - (size_t)len, " %02X", f[i]);
+    }
+    app_log("%s", buf);
 }
 
 static uint32_t fault_for(int rc)
@@ -603,6 +618,7 @@ static void try_start(void)
         }
         if (rc != FE_OK) {
             app_log("zero cal failed: %s (%d)", ads_strerror(rc), rc);
+            log_crc_frame(rc);
             s_faults |= fault_for(rc) | PROTO_F_CAL_INVALID;
             start_failed(ext);
             return;
@@ -719,6 +735,7 @@ void app_loop(void)
         int rc = measure(ch);
         if (rc != FE_OK) {
             app_log("measure failed: %s (%d)", ads_strerror(rc), rc);
+            log_crc_frame(rc);
             s_faults |= fault_for(rc);
             start_failed(s_adc_in_use == CMD_ADC_EXT);   /* re-init + re-zero on retry */
             s_last_retry_ms = now;

@@ -128,6 +128,8 @@ typedef struct {
     ads_cfg_t cfg;
     uint8_t   gain;        /* current PGA gain (1..128) */
     uint8_t   last_status; /* STATUS byte from the last conversion */
+    uint8_t   last_frame[5];  /* bytes after RDATA: [STATUS] data x3 [CRC] */
+    uint8_t   last_frame_len;
     uint8_t   dev_id;      /* ID register read at init */
 } ads124s08_t;
 
@@ -152,7 +154,7 @@ float ads_code_to_volts(const ads124s08_t *dev, int32_t code);
 /* Internal temperature sensor (deg C). Call ads_select() again afterwards. */
 int   ads_read_temperature(ads124s08_t *dev, float *deg_c);
 
-/* CRC-8 used by the ADS124S08 (x^8 + x^2 + x + 1, seed 0xFF). */
+/* CRC-8 used by the ADS124S08 (x^8 + x^2 + x + 1, seed 0x00). */
 uint8_t ads_crc8(const uint8_t *data, size_t n);
 
 /* Error code -> text for logs. */

@@ -6,10 +6,10 @@
 
 #include <string.h>
 
-/* Set to 1 if the CRC also covers the STATUS byte. If every reading on real
- * hardware fails with ADS_ERR_CRC, flip this. */
+/* Datasheet 9.3.13: the CRC covers the STATUS byte (when SENDSTAT is on) and
+ * the 3 data bytes; it is plain polynomial division, i.e. seed 0x00. */
 #ifndef ADS_CRC_INCLUDES_STATUS
-#define ADS_CRC_INCLUDES_STATUS 0
+#define ADS_CRC_INCLUDES_STATUS 1
 #endif
 
 #define ADS_MAX_FRAME        (2u + ADS_NUM_REGS)
@@ -42,7 +42,7 @@ static int gain_to_bits(uint8_t gain, uint8_t *bits)
 
 uint8_t ads_crc8(const uint8_t *data, size_t n)
 {
-    uint8_t crc = 0xFFu;
+    uint8_t crc = 0x00u;
     for (size_t i = 0; i < n; i++) {
         crc ^= data[i];
         for (int b = 0; b < 8; b++) {
@@ -256,6 +256,8 @@ int ads_convert(ads124s08_t *dev, int32_t *code, uint8_t *status)
         st = *p++;
     }
     const uint8_t *data = p;
+    memcpy(dev->last_frame, &rx[1], n - 1u);   /* for debugging a CRC mismatch */
+    dev->last_frame_len = (uint8_t)(n - 1u);
 
     if (has_crc) {
         const uint8_t *crc_start = (has_stat && ADS_CRC_INCLUDES_STATUS) ? &rx[1] : data;
